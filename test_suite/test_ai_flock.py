@@ -6,6 +6,7 @@ import asyncio
 import json
 import sqlite3
 import tempfile
+import time
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -71,6 +72,23 @@ class AIFlockTests(unittest.IsolatedAsyncioTestCase):
             source=self.b['_ai_flock_source']('-1');self.assertEqual(source['job_id'] if source else None,job if active else None)
         await self.b['update_ai_flock_job'](job,model(name='白天',groups='-1',start_time='09:00',end_time='11:00',prompt='聊天',provider_ids=provider))
         self.assertEqual((await self.b['list_ai_flock_jobs']())['jobs'][0]['end_next_day'],0)
+
+    async def test_avatar_state_sleeping_idle_working_and_window_priority(self):
+        db=self.b['conn'];db.execute("INSERT INTO watched_groups VALUES('-1','群',0)");db.commit();model=self.b['AIFlockJobInput']
+        self.b['now_local']=lambda:datetime(2026,10,30,10,0,tzinfo=timezone.utc)
+        provider=await self.provider()
+        created=await self.b['create_ai_flock_job'](model(name='白天',groups='-1',start_time='09:00',end_time='11:00',prompt='聊天',provider_ids=provider))
+        snap=self.b['_flock_avatar_snapshot']()
+        self.assertEqual((snap['state'],snap['enabled_jobs'],snap['active_jobs']),('default',1,1))
+        self.b['set_setting']('flock_job_last_%s'%created['id'],json.dumps({'ts':int(time.time()),'reply':'好','at':'x'}))
+        snap=self.b['_flock_avatar_snapshot']()
+        self.assertEqual(snap['state'],'working');self.assertGreater(snap['expires_in'],0)
+        self.b['set_setting']('flock_job_last_%s'%created['id'],json.dumps({'ts':int(time.time())-75,'reply':'旧','at':'x'}))
+        self.assertEqual(self.b['_flock_avatar_snapshot']()['state'],'default')
+        self.b['now_local']=lambda:datetime(2026,10,30,12,0,tzinfo=timezone.utc)
+        self.assertEqual(self.b['_flock_avatar_snapshot']()['state'],'sleeping')
+        db.execute('UPDATE ai_flock_jobs SET enabled=0 WHERE id=?',(created['id'],));db.commit()
+        self.assertEqual(self.b['_flock_avatar_snapshot']()['state'],'sleeping')
 
     async def test_cross_midnight_overlap_checks_early_hours_and_allows_adjacent_tasks(self):
         provider=await self.provider();db=self.b['conn'];db.executemany("INSERT INTO watched_groups VALUES(?,?,0)",[('-1','一群'),('-2','二群')]);db.commit();model=self.b['AIFlockJobInput']
@@ -163,6 +181,7 @@ class AIFlockTests(unittest.IsolatedAsyncioTestCase):
         await self.b['create_ai_flock_job'](self.b['AIFlockJobInput'](name='任务',groups='-1',start_time='09:00',end_time='11:00',prompt='短聊',provider_ids=provider,context_messages=3,message_chars=50,skill_chars=70,max_tokens=333))
         runtime=self.b['get_runtime']();runtime.client.get_messages=AsyncMock(return_value=[message(i,'消息'+str(i)+'-'+('长'*300)) for i in range(20,0,-1)])
         runtime.client.send_message=AsyncMock(return_value=message(30,out=True));self.b['_call_ai_any']=AsyncMock(return_value='短回复')
+        self.b['_friends_reference']=lambda limit=1600:''  # 本用例只校验 skill 预算，隔离本地个人画像文件
         original=type(runtime).skill_file
         with tempfile.TemporaryDirectory() as directory:
             path=__import__('pathlib').Path(directory)/'skill.md';path.write_text('S'*5000+'TAIL_MARKER');type(runtime).skill_file=path
