@@ -155,9 +155,13 @@ async function test(name,fn){await fn();count++;console.log('通过：'+name)}
     assert(html.includes('--acc-line:#8fa957'));
     assert(html.includes('html[data-theme="light"]{--acc-line:#527923}'));
     assert(html.includes('border-left-width:2px;border-left-color:var(--acc-line)'));
-    assert(html.includes('html[data-theme="dark"] .seg button.on{background:rgba(209,248,121,.10)'));
-    assert(html.includes('html[data-theme="dark"] .tabbar{background:linear-gradient(180deg,rgba(31,72,60,.98)'));
-    assert(html.includes('html[data-theme="light"] .tabbar{background:linear-gradient(180deg,#edf2e0'));
+    assert(html.includes('html[data-theme="dark"] .seg button.on{background:var(--acc-soft)'));
+    assert(html.includes('--tabbar-solid:linear-gradient(180deg,rgba(31,72,60,.98),rgba(24,58,48,.98))'));
+    assert(html.includes('--tabbar-bg:linear-gradient(180deg,#e9efd8,#d7e4c2)'));
+    for(const v of ['#fcfbf8','#f6efdd','#fbf9f6'])assert(html.includes(`--tabbar-bg:linear-gradient(180deg,${v}`));
+    assert(html.includes('html[data-theme="light"] .tabbar{background:var(--tabbar-bg)}'));
+    assert(!html.includes('html[data-theme="light"] .tabbar{background:rgba(255,255,255,.9)}'));
+    assert(html.includes('.tabbar{background:var(--tabbar-solid)'));
     assert(html.includes('.tabbar .tb{padding:7px 0 9px;gap:3px;font-size:11px}'));
     assert(html.includes('.tb-ic{width:32px;height:28px}.tb-ic svg{width:22px;height:22px}'));
     assert(!html.includes('padding-bottom:max(24px,env(safe-area-inset-bottom))'));
@@ -194,6 +198,81 @@ async function test(name,fn){await fn();count++;console.log('通过：'+name)}
     assert(mobile.includes('.card{padding:10px;border-radius:13px;margin-bottom:8px}'));
     assert(mobile.includes('.auto-cats button{min-height:30px;padding:5px 9px}'));
     assert(mobile.includes('.stat-v{font-size:22.5px}'));
+  });
+  await test('登录页期间停止轮询且不重建登录框',async()=>{
+    assert(html.includes('function stopPanelTimers()'));
+    assert(html.includes('if(!force&&!gate.classList.contains(\'hidden\'))return'));
+    assert(html.includes('if(panelLocked||pageIsHidden())return'));
+    assert(html.includes("if(msg==='未登录面板'){const g=document.querySelector('#loginGate')"));
+    assert(html.includes('panelLocked=true;stopPanelTimers()'));
+  });
+  await test('登录必须填写验证码，退出按钮有真实绑定',async()=>{
+    assert(html.includes('id="btnPanelOut" onclick="btnPanelOut()"'));
+    assert(html.includes("el.textContent='请输入图形验证码'"));
+    assert(html.includes("fetch('/api/settings',{headers:{'Accept':'application/json'}}"));
+  });
+  await test('主题组件：主题/组件两栏，右上角三件套成套切换',async()=>{
+    assert(html.includes('主题组件</span>'));
+    assert(html.includes('data-ap-tab="theme"')&&html.includes('data-ap-tab="component"'));
+    assert(html.includes('data-ap-pane="theme"')&&html.includes('data-ap-pane="component"'));
+    assert(html.includes('data-component-card="pixel"')&&html.includes('data-component-card="focus"')&&html.includes('data-component-card="sketch"'));
+    assert(html.includes('data-pixel-mirror')&&html.includes('data-fs-preview'));
+    assert(html.includes('id="fsMountTop"'));
+    assert(html.includes('customElements.define("focus-switch"'));
+    assert(html.includes('html[data-component="focus"] #btnTheme{'));
+    assert(html.includes('function applyComponent(')&&html.includes('ui_component:c'));
+    assert(html.includes("applyComponent(localStorage.getItem('tgp_component')||'pixel',false)"));
+    assert(html.includes("FocusSwitchSet.syncTheme(t)"));
+    assert(html.includes('.fs-mount .sr{'));
+  });
+  await test('专注去外框、三件套铁边收边，手绘组件用 sketchy 纸张描边',async()=>{
+    assert(html.includes('f=a*.008'));
+    assert(!html.includes('f=a*.046'));
+    assert(html.includes('html[data-component="focus"] #btnTheme::after'));
+    assert(html.includes('0 0 0 1.5px rgba(12,15,20,.62),inset 0 0 0 1px rgba(255,255,255,.45)'));
+    assert(html.includes('--focus-cap:45px')&&html.includes('height:var(--focus-cap)'));
+    assert(html.includes('--sk-chip:36px')&&html.includes('html[data-theme="dark"][data-component="sketch"] #accountTop'));
+    assert(html.includes('filter id="sketchy"')&&html.includes('feTurbulence')&&html.includes('feDisplacementMap'));
+    assert(html.includes('filter id="sketchy-sm"')&&html.includes('filter id="sketchy-md"'));
+    assert(html.includes('html[data-component="sketch"] #accountTop')&&html.includes('html[data-component="sketch"] #btnPanelOut'));
+    assert(html.includes('id="skMountTop"')&&html.includes('id="skChk"'));
+    assert(html.includes('sketch:{name:\'手绘\''));
+    assert(html.includes("input:checked~.sk-box"));
+    assert(html.includes('function sketchSync(')&&html.includes('FocusSwitchSet.adoptTheme(chk.checked?'));
+    assert(html.includes('skMount.setAttribute(\'aria-hidden\',c===\'sketch\''));
+    assert(!html.includes('input:checked+.sk-box'));
+    assert(html.includes('.comp-sketch-wrap .sk-switch{font-size:23px'));
+    assert(html.includes('  .comp-sketch-wrap .sk-switch{font-size:19px}'));
+    assert(html.includes('html[data-component="sketch"] #btnTheme{width:84px;height:var(--sk-chip)'));
+    assert(html.includes('border:2px solid #221d16'));
+    assert(html.includes('html[data-theme="dark"] .sk-switch .sk-box{border-color:#e9dfc7;'));
+    assert(!html.includes('border-color:#0f1319'));
+    assert(html.includes('html[data-component="sketch"] #btnTheme .sk-switch{font-size:14.4px}'));
+    assert(html.includes('box-shadow:3px 4px 0 1px rgba(26,26,26,.22)')&&!html.includes('rgba(34,29,22,.22)'));
+    assert(html.includes('.sk-switch{position:relative;display:block;margin:0;'));
+    assert(html.includes('transform:rotate(-.7deg);filter:url(#sketchy-sm)'));
+    assert(html.includes('box-shadow:3px 4px 0 1px rgba(26,26,26,.22)'));
+    assert(html.includes('开关是手绘的日月、云层与夜空。')&&!html.includes('同款墨线纸片'));
+  });
+  await test('勾选按钮改为翻转打勾并自动补块',async()=>{
+    assert(html.includes('input[type="checkbox"]+.tick{'));
+    assert(html.includes('rotateZ(360deg) rotateY(360deg)'));
+    assert(html.includes('color:var(--on-acc,#0b0d12)'));
+    assert(html.includes('cb.insertAdjacentElement(\'afterend\',t)'));
+    assert(html.includes("new MutationObserver(function(ms)"));
+    assert(html.includes('input[type="checkbox"]:focus-visible+.tick'));
+  });
+  await test('退出改为长按3秒确认并走燃烧转场，登录同样走燃烧',async()=>{
+    assert(html.includes('id="burnConfirm"')&&html.includes('id="bcHold"')&&html.includes('id="burnFx"'));
+    assert(html.includes('const DURATION=3000'));
+    assert(html.includes('window.openBurnConfirm();'));
+    assert(!html.includes('async function btnPanelOut(){'));
+    assert(html.includes("AccountBurn.play({originEl:btn,dest:gate,mode:'consume'})"));
+    assert(html.includes("AccountBurn.play({originEl:hold,dest:landing,mode:'reveal'})"));
+    assert(html.includes("if(!played)await BurnFX.run({glow:.92,label:'正在验证…'")===false);
+    assert(html.includes("await BurnFX.run({glow:1,label:'正在退出…'"));
+    assert(html.indexOf("await api('/api/panel/login'")<html.indexOf("mode:'consume'"));
+    assert(html.includes("trim()&&cap")||html.includes("if(!cap){const el=$('#lgErr')"));
   });
   await test('位图验证码直接显示且不泄露答案',async()=>{
     context.api=async()=>({image:'data:image/png;base64,aGVsbG8=',required:true});
@@ -588,7 +667,7 @@ async function test(name,fn){await fn();count++;console.log('通过：'+name)}
   });
   await test('备份真实 api 包装通过 mock fetch 展示 409 活动冲突与 401 登录错误',async()=>{
     let gated=0;const requests=[];
-    const apiContext=vm.createContext({fetch:async(p,o)=>{requests.push([p,o]);return {status:409,ok:false,json:async()=>({detail:'mock 活动任务中，禁止清理'})}},showLoginGate(){gated++}});
+    const apiContext=vm.createContext({fetch:async(p,o)=>{requests.push([p,o]);return {status:409,ok:false,json:async()=>({detail:'mock 活动任务中，禁止清理'})}},showLoginGate(){gated++},requireAuth(){gated++}});
     vm.runInContext(slice('// ---------- 账号请求范围 ----------','const esc='),apiContext);
     await loadMockBackups();context.api=apiContext.api;context.window.confirm=()=>true;await run("cleanupBackups('keep_latest')");
     assert.strictEqual(requests.length,1);assert.strictEqual(requests[0][0],'/api/backups/cleanup');
@@ -866,7 +945,7 @@ async function test(name,fn){await fn();count++;console.log('通过：'+name)}
   });
   await test('真实 api 函数的 HTTP 错误使用模拟 fetch 显示原因与登录提示',async()=>{
     let gated=0;
-    const apiContext=vm.createContext({fetch:async()=>({status:400,ok:false,json:async()=>({error:'mock HTTP 参数错误'})}),showLoginGate(){gated++}});
+    const apiContext=vm.createContext({fetch:async()=>({status:400,ok:false,json:async()=>({error:'mock HTTP 参数错误'})}),showLoginGate(){gated++},requireAuth(){gated++}});
     vm.runInContext(slice('// ---------- 账号请求范围 ----------','const esc='),apiContext);
     context.api=apiContext.api;selectImage();await run('testCaptchaRecognition()');
     assert(element('#captchaTestResult').textContent.includes('mock HTTP 参数错误'));assert(!element('#captchaTestBtn').disabled);
@@ -882,6 +961,8 @@ async function test(name,fn){await fn();count++;console.log('通过：'+name)}
     assert(markup.includes('命令后等待'));assert(markup.includes('0 秒'));assert(markup.includes('复用同一按钮'));
     assert(markup.includes('&lt;img'));assert(!markup.includes('<img'));
     assert(markup.includes('AI 选按钮')&&markup.includes('AI 未返回可映射'));assert(!markup.includes('脚本按钮'));
+    assert(markup.includes('class="log-steps st-no"'));assert(markup.includes('class="lstep end"'));
+    assert((markup.match(/class="dot"/g)||[]).length>=6);assert(!markup.includes('<div class="line"><span class="k">'));
   });
   await test('定时抢注日志区分历史按钮和真实发送指令',async()=>{
     context.logFixture={action:'scheduled_register',ok:0,ts:1,chat_id:'@dummy',content:'/start',detail:{task:'抢注',status:'unconfirmed',button_source:'history',test_only:true,command:'/start',error:'未收到指定内容'}};
@@ -892,7 +973,7 @@ async function test(name,fn){await fn();count++;console.log('通过：'+name)}
   await test('签到日志展示结果等待零边界且兼容缺少新字段',async()=>{
     for(const values of [{result_delay:0,result_timeout:1},{result_delay:120,result_timeout:300}]){
       context.logFixture={action:'signin',ok:1,ts:1,detail:{...values}};const markup=run('logRow(logFixture)');
-      for(const [label,value] of [['结果判断前延迟',values.result_delay],['等待最终回复上限',values.result_timeout]])assert(markup.includes('<span class="k">'+label+'</span>'+value+' 秒'));
+      for(const [label,value] of [['结果判断前延迟',values.result_delay],['等待最终回复上限',values.result_timeout]])assert(markup.includes('<span class="lstep-k">'+label+'</span><span class="lstep-v">'+value+' 秒</span>'));
     }
     context.logFixture={action:'signin',ok:1,ts:1,detail:{}};const old=run('logRow(logFixture)');assert(!old.includes('结果判断前延迟')&&!old.includes('等待最终回复上限'));assert(old.includes('成功'));
     context.logFixture.detail={result_delay:'<img src=x>',result_timeout:'<script>bad()</script>'};const safe=run('logRow(logFixture)');assert(safe.includes('&lt;img')&&safe.includes('&lt;script'));assert(!safe.includes('<img')&&!safe.includes('<script'));
@@ -918,11 +999,88 @@ async function test(name,fn){await fn();count++;console.log('通过：'+name)}
   function resetBatch(kind='window'){ex('batchBusy=false;selectedAutoIds=new Set([1,2]);invalidateBatchPreview()');q('#batchKind').value=kind;q('#batchStart').value='08:00';q('#batchEnd').value='12:00';q('#batchEvery').value='1';q('#batchUnit').value='60'}
   await test('浅色主题同步 iOS Safari 系统栏取色与 html 背景',async()=>{
     const meta=q('meta[name="theme-color"]');
+    ex("applyThemeColor('forest',false)");
     ex("applyTheme('light')");
     assert.strictEqual(meta.getAttribute('content'),'#f3f2e9');assert.strictEqual(app.document.documentElement.style.backgroundColor,'#f3f2e9');assert.strictEqual(app.document.documentElement.style.colorScheme,'light');assert.strictEqual(app.document.documentElement.dataset.theme,'light');
     ex("applyTheme('dark')");
     assert.strictEqual(meta.getAttribute('content'),'#0b211e');assert.strictEqual(app.document.documentElement.style.backgroundColor,'#0b211e');assert.strictEqual(app.document.documentElement.dataset.theme,'dark');
     assert(html.includes('<meta name="theme-color" id="themeColor"'));assert(html.includes("localStorage.getItem('tgp_theme')"));
+  });
+  await test('外观配色支持苍绿、墨纸、罐景与昼夜并同步服务器',async()=>{
+    for(const c of ['forest','paper','capsule','daynight'])assert(html.includes(`data-theme-color="${c}"`));
+    assert(html.includes('苍绿')&&html.includes('墨纸')&&html.includes('宣纸暖白')&&html.includes('罐景')&&html.includes('深蓝罐窗')&&html.includes('昼夜')&&html.includes('夜紫微光'));
+    for(const s of ['深林绿底 · 青柠高亮','宣纸暖白 · 墨黑高亮','深蓝罐窗 · 暖橘灯光','夜紫微光 · 日间暖阳'])assert(html.includes(s));
+    assert(html.includes('html[data-palette="paper"][data-theme="light"]')&&html.includes('--bg:#f6f4f0'));
+    assert(html.includes('html[data-palette="capsule"][data-theme="dark"]')&&html.includes('--bg:#0a0d1c'));
+    assert(html.includes('html[data-palette="capsule"][data-theme="light"]')&&html.includes('--bg:#f2ecdc'));
+    assert(html.includes('--acc:#ffbd66')&&html.includes('--acc:#a9631a'));
+    assert(html.includes('html[data-palette="daynight"][data-theme="dark"]')&&html.includes('--bg:#08080c'));
+    assert(html.includes('html[data-palette="daynight"][data-theme="light"]')&&html.includes('--bg:#f1efea'));
+    assert(html.includes('--acc:#8f7dff')&&html.includes('--acc:#b3740f'));
+    assert(html.includes('--header-bg:rgba(10,13,28,.86)')&&html.includes('--header-bg:rgba(242,236,220,.9)'));
+    assert(html.includes('var(--tabbar-solid)')&&html.includes('var(--input-bg)')&&html.includes('var(--glow-a)'));
+    assert(!html.includes('background:rgba(11,33,30,.86)'));
+    assert(html.includes("localStorage.getItem('tgp_theme_color')")&&html.includes("theme_color:currentThemeColor()"));
+    assert(html.includes("if(!B[c])c='daynight'"));
+    assert(html.includes("THEME_COLORS[value]?value:'daynight'"));
+    assert(html.includes("L.getItem('tgp_theme_v2')")&&html.includes("L.setItem('tgp_theme_color','daynight')"));
+    assert(html.includes('background:var(--sw-off)')&&html.includes('.switch.on::after{background:var(--on-acc)}'));
+    assert(!html.includes('.switch.on{background:#22c55e'));
+    assert(html.includes('--sw-off:rgba(35,35,31,.19)')&&html.includes('--sw-off:rgba(244,241,232,.24)'));
+    ex("applyThemeColor('paper',false);applyTheme('light')");
+    const meta=q('meta[name="theme-color"]');
+    assert.strictEqual(app.document.documentElement.dataset.palette,'paper');assert.strictEqual(meta.getAttribute('content'),'#f6f4f0');
+    assert.strictEqual(store.get('tgp_theme_color'),'paper');
+    ex("applyThemeColor('capsule',false);applyTheme('light')");
+    assert.strictEqual(app.document.documentElement.dataset.palette,'capsule');assert.strictEqual(meta.getAttribute('content'),'#f2ecdc');
+    ex("applyThemeColor('capsule',false);applyTheme('dark')");
+    assert.strictEqual(meta.getAttribute('content'),'#0a0d1c');
+    ex("applyThemeColor('daynight',false);applyTheme('dark')");
+    assert.strictEqual(app.document.documentElement.dataset.palette,'daynight');assert.strictEqual(meta.getAttribute('content'),'#08080c');
+    ex("applyThemeColor('daynight',false);applyTheme('light')");
+    assert.strictEqual(meta.getAttribute('content'),'#f1efea');
+    ex("applyThemeColor('forest',false);applyTheme('dark')");
+    assert.strictEqual(app.document.documentElement.dataset.palette,'forest');assert.strictEqual(meta.getAttribute('content'),'#0b211e');
+  });
+  await test('日夜切换为像素开关：随主题取色、带音效、可无障碍切换',async()=>{
+    assert(html.includes('id="themeToggleCanvas"')&&html.includes('role="switch"')&&html.includes('aria-checked="false"'));
+    assert(!html.includes('id="icMoon"')&&!html.includes('id="icSun"'));
+    assert(html.includes('const PixelSwitch=')&&html.includes("PixelSwitch.set(t)"));
+    assert(html.includes("PixelSwitch.sound(t==='light')")&&html.includes('const prevTheme=document.documentElement.dataset.theme'));
+    assert(!html.includes("PixelSwitch.sound(cur==='light')"));
+    assert(html.includes('paint(SUN,outA,t*1.2)')&&html.includes('paint(MOON,inA,(1-t)*1.2+0.02)'));
+    assert(html.includes("const AC=window.AudioContext||window.webkitAudioContext"));
+    assert(html.includes("ctx.createBiquadFilter()")&&html.includes("o.type='triangle'"));
+    assert(html.includes("prefers-reduced-motion: reduce"));
+    assert(html.includes("btn.setAttribute('aria-checked'"));
+    assert((html.match(/--tg-track:/g)||[]).length===8);
+    for(const v of ['#0e2b26','#dbe4cf','#171714','#e6e3da','#0b0f22','#e7dcc6','#101018','#e7e3da'])assert(html.includes('--tg-track:'+v));
+    assert(html.includes('#btnTheme{width:64px;height:34px')&&html.includes('#btnTheme{width:52px;height:28px'));
+  });
+  await test('顶部账号、日夜开关、退出统一为同款玻璃胶囊',async()=>{
+    assert(html.includes('#accountTop,#btnPanelOut{')&&html.includes('height:34px;border-radius:999px'));
+    assert(html.includes('background-color:var(--tg-track)'));
+    assert(html.includes('#accountTop:hover,#btnPanelOut:hover{border-color:var(--acc)'));
+    assert(html.includes('#accountTop,#btnPanelOut{height:31px}')&&html.includes('#accountTop,#btnPanelOut{height:28px}'));
+    assert(html.includes('#accountTop,#btnPanelOut{height:33px}'));
+    assert(html.includes('#btnPanelOut{padding-inline:20px 9px}')&&html.includes('#btnPanelOut::before{font-size:10.5px}'));
+    assert(!html.includes('content:"退出"'));
+    assert(html.includes('#btnPanelOut::before{content:"";position:absolute;left:10px'));
+    const accRule=(html.match(/#accountTop\{[^}]*appearance:none[^}]*\}/)||[''])[0];
+    assert(accRule.length>0&&!accRule.includes('svg+xml'));
+    assert(html.includes('@media(max-width:390px)'));
+  });
+  await test('底部导航整条胶囊液态：任意位置拉出液团、断开液滴，不改按钮样式',async()=>{
+    assert(html.includes('const LiquidNav=')&&html.includes('tabbar-liquid'));
+    assert(html.includes("matchMedia('(max-width:759px)').matches"));
+    assert(html.includes("matchMedia('(prefers-reduced-motion: reduce)').matches"));
+    assert(html.includes(".tabbar-liquid{position:absolute;left:0;right:0;bottom:0;height:calc(100% + 154px);width:100%;pointer-events:none;z-index:55"));
+    assert(html.includes('.tabbar .tb{position:relative;z-index:56}'));
+    assert(html.includes('function liqEdge(px,py)')&&html.includes('let k=\'top\';for(const e of [\'left\',\'right\'])'));
+    assert(html.includes('function liqGuard(e)')&&html.includes('function liqUp()'));
+    assert(html.includes('S.drop={x:tx,y:ty'));
+    assert(html.includes("bar.classList.add('liquid-paint')")&&html.includes('uBlob2'));
+    assert(!html.includes('.tabbar.liquid-on .tb{')&&!html.includes('.tb.liquid'));
   });
   await test('自定义表单只提供最新六类步骤、严格JSON和移动触控约束',async()=>{
     const form=formOf('custom');
@@ -1507,9 +1665,9 @@ async function test(name,fn){await fn();count++;console.log('通过：'+name)}
   });
   await test('总览驾驶舱渲染今日执行、接下来任务和系统状态',async()=>{
     ex("selectedAccount='dash-a';accountEpoch++");
-    const dashboardMock={today:{success:12,failed:2,pending:1,total:15,success_rate:85.7,running:1,queued:0,last_failure:{task_id:7,name:'主号签到',ts:1795902000,error:'按钮未找到',category:'button',category_label:'按钮不匹配'}},upcoming:[{id:1,name:'主号签到',type:'signin',type_label:'签到',target:'@SignBot',next_run_at:1795905600,running:false,queued:false},{id:2,name:'群聊保号',type:'keepalive',type_label:'群聊保号',target:'Emby 群',next_run_at:1795912800,running:false,queued:false}],health:{open:2,failed_events:5,days:7,categories:[{key:'button',label:'按钮不匹配',count:1},{key:'timeout',label:'等待超时',count:1}],issues:[{id:7,name:'主号签到',type:'signin',type_label:'签到',status:'failed',running:false,queued:false,retry_count:2,retry_limit:3,last_attempt:1795902000,last_failure_ts:1795902000,fail_count:4,error:'按钮未找到',category:'button',category_label:'按钮不匹配',hint:'核对按钮匹配',can_retry:true,can_confirm:true},{id:8,name:'晚间红包',type:'redpacket',type_label:'红包',status:'unconfirmed',running:false,queued:false,retry_count:1,retry_limit:2,last_attempt:1795901800,last_failure_ts:1795901800,fail_count:1,error:'等待超时',category:'timeout',category_label:'等待超时',hint:'检查机器人',can_retry:true,can_confirm:false}]},ai:{used:900,limit:1000,warning:true,paused:false},session:{logged_in:true,phase:'ready',error:''},backup:{enabled:true,mode:'统一上传',time:'03:30',last_run:'2026-11-29 03:30',last_error:''},now:'2026-11-29 09:00'};
+    const dashboardMock={today:{success:12,failed:2,pending:1,total:15,success_rate:85.7,running:1,queued:0,prev:{success:7,failed:3,total:10,success_rate:70},last_failure:{task_id:7,name:'主号签到',ts:1795902000,error:'按钮未找到',category:'button',category_label:'按钮不匹配'}},upcoming:[{id:1,name:'主号签到',type:'signin',type_label:'签到',target:'@SignBot',next_run_at:1795905600,running:false,queued:false},{id:2,name:'群聊保号',type:'keepalive',type_label:'群聊保号',target:'Emby 群',next_run_at:1795912800,running:false,queued:false}],health:{open:2,failed_events:5,days:7,categories:[{key:'button',label:'按钮不匹配',count:1},{key:'timeout',label:'等待超时',count:1}],issues:[{id:7,name:'主号签到',type:'signin',type_label:'签到',status:'failed',running:false,queued:false,retry_count:2,retry_limit:3,last_attempt:1795902000,last_failure_ts:1795902000,fail_count:4,error:'按钮未找到',category:'button',category_label:'按钮不匹配',hint:'核对按钮匹配',can_retry:true,can_confirm:true},{id:8,name:'晚间红包',type:'redpacket',type_label:'红包',status:'unconfirmed',running:false,queued:false,retry_count:1,retry_limit:2,last_attempt:1795901800,last_failure_ts:1795901800,fail_count:1,error:'等待超时',category:'timeout',category_label:'等待超时',hint:'检查机器人',can_retry:true,can_confirm:false}]},ai:{used:900,limit:1000,warning:true,paused:false},session:{logged_in:true,phase:'ready',error:''},backup:{enabled:true,mode:'统一上传',time:'03:30',last_run:'2026-11-29 03:30',last_error:''},now:'2026-11-29 09:00'};
     const requests=[];app.api=async(p,o)=>{requests.push([p,o]);assert.strictEqual(p,'/api/dashboard?days=7');assert.strictEqual(o._account.id,'dash-a');return copy(dashboardMock)};
-    await ex('loadDashboard(true)');assert.strictEqual(q('#dashOk').textContent,'12');assert.strictEqual(q('#dashFail').textContent,'2');assert(q('#dashTodaySub').textContent.includes('85.7%'));assert(q('#dashNext').innerHTML.includes('主号签到'));assert(q('#healthList').innerHTML.includes('按钮不匹配'));assert(q('#healthList').innerHTML.includes('晚间红包'));assert(q('#sysTokens').textContent.includes('900'));assert(q('#sysBackup').textContent.includes('统一上传'));assert.strictEqual(requests.length,1);
+    await ex('loadDashboard(true)');assert.strictEqual(q('#dashOk').textContent,'12');assert.strictEqual(q('#dashFail').textContent,'2');assert(q('#dashTodaySub').textContent.includes('85.7%'));assert(q('#dashTodaySub').innerHTML.includes('dash-trend up'));assert(q('#tbLogBadge').textContent==='2');assert(q('#dashNext').innerHTML.includes('主号签到'));assert(q('#healthList').innerHTML.includes('按钮不匹配'));assert(q('#healthList').innerHTML.includes('晚间红包'));assert(q('#sysTokens').textContent.includes('900'));assert(q('#sysBackup').textContent.includes('统一上传'));assert.strictEqual(requests.length,1);
   });
   await test('任务健康分类筛选和重试提交只带任务与动作',async()=>{
     ex("selectedAccount='dash-b';accountEpoch++");
@@ -1555,6 +1713,7 @@ async function test(name,fn){await fn();count++;console.log('通过：'+name)}
       assert(html.includes('data-demo="'+key+'"'));
       assert(html.includes('data-scene="'+key+'"'));
     }
+    assert(html.includes('人形分身能干什么？'));
     assert(html.includes('验证码已识别'));
     assert(html.includes('群聊水群')&&html.includes('class="demo-typing"'));
     assert(html.includes('浏览详情页 · 自动起播')&&html.includes('模拟拖动进度'));
@@ -1563,6 +1722,93 @@ async function test(name,fn){await fn();count++;console.log('通过：'+name)}
     assert(html.includes("water:['AUTO / CHAT','水群']"));
     assert(html.includes('4500')&&html.includes('%tabs.length'));
     assert(html.includes("card.addEventListener('mouseenter',stop)")&&html.includes("document.addEventListener('visibilitychange'"));
+  });
+  await test('未登录首页先看功能演示，右下角再点登录',async()=>{
+    assert(html.includes('id="previewGate"')&&html.includes('id="previewDemo"'));
+    assert(html.includes('id="pvLogin"')&&html.includes('onclick="openLoginGateFromPreview()"'));
+    assert(html.includes('function openLoginGateFromPreview(){'));
+    const gate=slice('function showLoginGate(force){','panelLocked=true;');
+    assert(gate.includes("const pv=$('#previewGate');if(pv)pv.classList.add('hidden');"));
+    assert(html.includes('function showAuthLanding(){')&&html.includes('function requireAuth(){'));
+    assert(html.includes('if(!panelAuthed){showAuthLanding();return}'));
+    assert(html.includes('{requireAuth();throw'));
+    assert(!html.includes('{showLoginGate();throw'));
+    assert(html.includes('function mountFeatureDemo(card){')&&html.includes('mountFeatureDemo(host)'));
+    assert(html.includes('host.innerHTML=main.innerHTML'));
+    assert(html.includes('if(main&&!host.dataset.built)')||html.includes('if(host&&main&&!host.dataset.built)'));
+    const logout=slice('async function doBurnLogout(){','toast(\'已退出面板\');');
+    assert(logout.includes('showAuthLanding()')&&!logout.includes('showLoginGate(true)'));
+    assert(logout.includes("const landing=$('#previewGate')")&&logout.includes('dest:landing'));
+    assert(html.includes('.ab-dest>#previewGate{'));
+    assert(html.includes("toast('已退出全部设备');showAuthLanding()"));
+    assert(html.includes('.pv-login{')&&html.includes('.pv-foot{'));
+  });
+  await test('登录页与未登录首页都有 GitHub 点星入口',async()=>{
+    const link='href="https://github.com/MakkaPakka518/TG-Persona" target="_blank" rel="noopener noreferrer"';
+    assert(html.includes('class="lg-ico lg-star" id="lgStar"'));
+    assert(!html.includes('>Star'));
+    assert.strictEqual(html.split(link).length-1,3);
+    assert.strictEqual(html.split('onclick="starRepoHint()"').length-1,3);
+    assert(html.includes('function starRepoHint(){')&&html.includes('点右上角 Star 就能点亮'));
+    assert(html.includes('.lg-star:hover{color:#e3b341')&&html.includes('.pv-actions{position:fixed'));
+    assert(html.includes('class="lg-ico lg-gh" id="lgGh" href="https://github.com/MakkaPakka518"'));
+    assert(html.includes('class="pv-ico pv-gh" id="previewGh" href="https://github.com/MakkaPakka518"'));
+    assert(html.includes('class="lg-ico lg-tg" id="lgTg" href="https://t.me/MakkaPakkaOvO"'));
+    assert(html.includes('class="pv-ico pv-tg" id="previewTg" href="https://t.me/MakkaPakkaOvO"'));
+    assert(html.includes('class="pv-ico pv-star" id="previewStar"')&&html.includes('.pv-star svg{width:17px;height:17px}'));
+    assert(html.includes('border-radius:999px'));
+  });
+  await test('面板页脚居中放 Telegram、GitHub 与点星入口',async()=>{
+    assert(html.includes('<footer class="app-foot" id="appFoot">'));
+    assert(html.includes('id="footTg" href="https://t.me/MakkaPakkaOvO"'));
+    assert(html.includes('id="footGh" href="https://github.com/MakkaPakka518"'));
+    assert(html.includes('id="footStar" href="https://github.com/MakkaPakka518/TG-Persona"')&&html.includes('onclick="starRepoHint()"'));
+    assert(html.includes('.app-foot{display:flex;flex-direction:column;align-items:center'));
+    // 内容少的页面页脚也要贴底：main 纵向 flex + 弹性空档
+    assert(html.includes('display:flex;flex-direction:column;min-height:calc(100dvh - var(--hdr-h,78px))'));
+    assert(html.includes('.af-spacer{flex:1 1 auto;min-height:44px}'));
+    // 登录页项目名：色散拼合动画
+    assert(html.includes('<span class="lg-wm" id="lgWm">'));
+    assert(html.includes('function chromaticAssemble('));
+    assert(html.includes("chromaticAssemble($('#lgWm'),$('#lgDot'))"));
+    assert(html.includes('<span class="lg-wm" id="pvWm">TG PERSONA</span>'));
+    assert(html.includes("chromaticAssemble($('#pvWm'),$('#pvDot'))"));
+    // uiverse 组件移植：开关发光 / 按钮霓虹 / 聚焦环 / ghost 扫光 / AI 试跑光球
+    assert(html.includes('0 0 16px -1px var(--tg-glow)'));
+    assert(html.includes('html[data-theme="dark"] .btn{box-shadow'));
+    assert(html.includes('inset 0 0 14px var(--acc-soft)'));
+    assert(html.includes('.ghost::before{content:""'));
+    // ThreeUI 批次三：账号检测 HUD / 桌面邻近 Dock / 任务健康线框插图
+    assert(html.includes('.hud{position:relative;margin:10px 0 12px'));
+    assert(html.includes('id="kaHud"'));
+    assert(html.includes('function kaHudSync(live)'));
+    assert(html.includes('kaHudSync(live);'));
+    assert(html.includes("live.mode==='probe'"));
+    assert(html.includes('@media(min-width:901px) and (hover:hover)'));
+    assert(html.includes('class="empty empty-wf"'));
+    assert(html.includes('canvas.wf-empty'));
+    assert((html.match(/class="ctl-ico"/g)||[]).length===2);
+    assert(html.includes('.ctl-t .ctl-ico{width:17px;height:17px'));
+    assert(html.includes('id="tbLogBadge"'));
+    assert(html.includes('class="skl"'));
+    assert(html.includes('@keyframes sklsh'));
+    assert(html.includes('ctx.moveTo(cx,top)'));
+    // uiverse 批次二：滑动分段 / 圆形勾选 / 胶囊提示 / 细进度 / 3D 统计卡
+    assert(html.includes('.seg.segx .segx-hl{position:absolute'));
+    assert(html.includes("seg.classList.add('segx')"));
+    assert(html.includes('input[type="checkbox"]+.tick{width:22px;height:22px;border-radius:50%'));
+    assert(html.includes('input[type="checkbox"]:checked+.tick{transform:scale(1.06)'));
+    assert(html.includes('.toast::before{content:"\\2713"'));
+    assert(html.includes('.slim-prog>i{position:absolute'));
+    assert(html.includes('class="slim-prog hidden" id="aiRunProg"'));
+    assert(html.includes('.card.stat-card::before'));
+    assert(html.includes('class="ai-orb-wrap hidden" id="aiRunOrb"'));
+    assert(html.includes("orb.classList.toggle('hidden',data.status!=='running')"));
+    assert(html.includes('<div class="af-spacer" aria-hidden="true"></div>'));
+    assert(html.includes("document.documentElement.style.setProperty('--hdr-h'"));
+    assert(html.includes('.af-links{display:flex;align-items:center;justify-content:center'));
+    // 页脚必须挂在 main 里、tabbar 之前，登录后的每个页面底部都能看到
+    assert(html.indexOf('id="appFoot"')>html.indexOf('id="tab-settings"')&&html.indexOf('id="appFoot"')<html.indexOf('<div class="tabbar">'));
   });
   await test('观看保号最近执行与账号详情左对齐',async()=>{
     const code=slice('function renderEmbyAccounts(){','box.onclick=e=>');

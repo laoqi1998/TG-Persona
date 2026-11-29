@@ -56,7 +56,12 @@ def probe():
         main._login_fail.clear(); main._captcha.clear()
         response = client.post('/api/panel/login', json={'password': 'Only-test-password-123'},
                                headers={'x-forwarded-proto': 'https'})
-        check(response.status_code == 200, '正确密码登录成功')
+        check(response.status_code == 400, '不填验证码不能登录')
+        main._captcha['testclient'] = ('AB12', time.time())
+        response = client.post('/api/panel/login', json={'password': 'Only-test-password-123', 'captcha': 'ab12'},
+                               headers={'x-forwarded-proto': 'https'})
+        check(response.status_code == 200, '正确密码加验证码登录成功')
+        check('ab12' not in (response.text or ''), '登录响应不回显验证码')
         check('secure' not in response.headers['set-cookie'].lower(), '不可信XFP不能伪造HTTPS')
         check(client.get('/api/settings').status_code == 200, '有效会话可访问API')
         check(client.post('/api/panel/password', json={'password': 'Another-test-password-456'}).status_code in (400,403), '改密要求原密码')
@@ -79,8 +84,18 @@ def probe():
         check(response.status_code == 429, '换XFF不能绕过锁定')
         main._login_fail.clear();main._captcha.clear()
         https_client = TestClient(main.app, base_url='https://testserver')
-        response=https_client.post('/api/panel/login',json={'password':'Another-test-password-456'})
+        main._captcha['testclient'] = ('CD34', time.time())
+        response=https_client.post('/api/panel/login',json={'password':'Another-test-password-456','captcha':'CD34'})
         check(response.status_code == 200 and 'secure' in response.headers['set-cookie'].lower(), 'HTTPS登录启用Secure cookie')
+        main.set_setting('theme_color','forest'); main.set_setting('theme_default_v','')
+        main.migrate_theme_default()
+        check(main.get_setting('theme_color')=='daynight' and main.get_setting('theme')=='dark', '旧默认苍绿迁移为昼夜深色')
+        main.set_setting('theme_color','forest'); main.migrate_theme_default()
+        check(main.get_setting('theme_color')=='forest', '主题迁移只执行一次')
+        check('secure' in https_client.post('/api/panel/logout').headers['set-cookie'].lower(), 'HTTPS退出时同属性删除cookie')
+        check(https_client.get('/api/settings').status_code == 401, '退出后会话立即失效')
+        main._captcha['testclient'] = ('GH78', time.time())
+        check(https_client.post('/api/panel/login', json={'password': 'Another-test-password-456', 'captcha': 'GH78'}).status_code == 200, '退出后可重新登录')
         check(https_client.get('/api/autos').status_code == 200, '自动任务接口可用')
         result=https_client.post('/api/autos',json={'name':'test-signin','type':'signin','target':'@dummy','command':'/sign','enabled':0})
         check(result.status_code == 200, '创建禁用测试签到任务成功')
@@ -88,6 +103,13 @@ def probe():
         check(len(tasks)==1 and tasks[0]['signed_today'] is False, '新任务不误显示今日已签')
         main.conn.execute('UPDATE automations SET last_at=? WHERE id=?',('2000-01-01',tasks[0]['id']));main.conn.commit()
         check(https_client.get('/api/autos').json()['autos'][0]['signed_today'] is False, '旧成功日期不显示今日已签')
+        now_ts = int(time.time())
+        for ts, ok in ((now_ts, 1), (now_ts - 86400, 1), (now_ts - 86400, 0)):
+            main.conn.execute("INSERT INTO hits(ts,action,ok,detail) VALUES(?,?,?,?)", (ts, 'signin', ok, '{}'))
+        main.conn.commit()
+        dash_today = https_client.get('/api/dashboard?days=7').json()['today']
+        check(dash_today['success'] >= 1, '驾驶舱统计今日成功')
+        check(dash_today['prev']['success'] >= 1 and dash_today['prev']['failed'] >= 1, '驾驶舱返回昨日对比数据')
         # 新增测试端点必须经过真实 middleware/Pydantic，外部调用全部 mock。
         from unittest.mock import AsyncMock, patch
         from fastapi.testclient import TestClient
