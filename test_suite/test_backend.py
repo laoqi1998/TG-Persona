@@ -109,7 +109,11 @@ def load_backend():
                         '_LE_REPLAY', '_LE_STATS', '_LE_SAMPLES', '_LE_FLUSH_AT', "PEOPLE_LINES", "PEOPLE_WHITE_LINES", "PEOPLE_BUDGET", "PEOPLE_SAMPLE_STEP", "_PEOPLE_RUNNING", "_PEOPLE_TRACE", "PEOPLE_PERSONA_SECTIONS", "PEOPLE_PERSONA_MAX_CHARS", "PEOPLE_MBTI_OK", "PEOPLE_ZODIAC_OK", "STUDY_LAYER_DETAIL_MAX", "STUDY_LAYER_SUMMARY_MAX", "STUDY_LAYER_MAX_WORK", "STUDY_LAYER_PAGE_MERGED", "RECALL_FLOOR", "RECALL_DUP_RATIO", "RECALL_STABLE_RATIO", "PEOPLE_PROFILE_PROMPT", "_POEM_PUNCT", "POEM_MASK_CHARS", "POEM_FILL_MASK_CHARS", "_poem_lines", "_poem_lock",
                         'MEMORY_STALE_DAYS', 'SENT_DEDUPE_SECONDS', 'BUBBLE_SPLIT_RATIO',
                         'BUBBLE_SPLIT_RATIO_AFTER_GRAB', 'BUBBLE_MAX_PARTS', 'WEB_SIGNIN_UA',
-                        'CC_REGISTER_SITE', 'CC_CODE_RE', 'CC_CODE_SKIP_RE', 'CC_CODE_FRESH_RE'}
+                        'CC_REGISTER_SITE', 'CC_CODE_RE', 'CC_CODE_SKIP_RE', 'CC_CODE_FRESH_RE',
+                        'TEXT_CAPTCHA_PROMPT', 'TEXT_CAPTCHA_WORDS', 'TEXT_CAPTCHA_ACTION_WORDS',
+                        '_REDPACKET_REPEAT_WORDS', '_REDPACKET_BLOCK_WORDS', '_REDPACKET_EXPIRED_WORDS',
+                        '_REDPACKET_SUCCESS_WORDS', '_REDPACKET_HINT_WORDS', '_REDPACKET_RESULT_LABELS',
+                        'EMOJI_SEQ_WORDS', '_EMOJI_CHAR_RE', '_EMOJI_SPLIT_RE', 'SESSION_PROBE_GRACE'}
     selected = []
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -349,6 +353,7 @@ class BackendBase(unittest.IsolatedAsyncioTestCase):
             self.b['client'].get_entity.assert_awaited_with(expected)
 
     async def test_health_temporary_failure_not_session_revoked(self):
+        self.b['SESSION_PROBE_GRACE'] = 0
         self.b['client'].get_me.side_effect = TimeoutError()
         await self.b['_health_check_once']()
         self.assertEqual(self.b['tg_state']['phase'], 'ready')
@@ -356,6 +361,7 @@ class BackendBase(unittest.IsolatedAsyncioTestCase):
         self.b['send_notify'].assert_not_called()
 
     async def test_health_rpc_error_not_cached_as_revoked(self):
+        self.b['SESSION_PROBE_GRACE'] = 0
         # 回归 Telethon is_user_authorized 把任意 RPCError 缓存成 False 的误判。
         self.b['client'].get_me.side_effect = RPCError('gateway')
         await self.b['_health_check_once']()
@@ -368,35 +374,62 @@ class BackendBase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.b['session_fail_streak'], 0)
 
     async def test_health_explicit_unauthorized_error_rechecks_and_recovers(self):
+        self.b['SESSION_PROBE_GRACE'] = 0
+        # 漏报优先级低于误报：要连续 3 次确认失效才推送，前两次只记复核中。
         self.b['client'].get_me.return_value = None
-        await self.b['_health_check_once']()
-        self.assertEqual(self.b['tg_state']['phase'], 'ready')
-        self.assertEqual(self.b['send_notify'].call_count, 0)
-        await self.b['_health_check_once']()
+        with patch.object(asyncio, 'sleep', new=AsyncMock()):
+            for strike in (1, 2):
+                await self.b['_health_check_once']()
+                self.assertEqual(self.b['tg_state']['phase'], 'ready')
+                self.assertIn('（%d/3）' % strike, self.b['tg_state']['health_error'])
+            self.assertEqual(self.b['send_notify'].call_count, 0)
+            await self.b['_health_check_once']()
         self.assertEqual(self.b['tg_state']['phase'], 'error')
         self.assertEqual(self.b['send_notify'].call_count, 1)
         self.b['client'].get_me.return_value = SimpleNamespace(id=1, first_name='测试')
-        await self.b['_health_check_once']()
+        with patch.object(asyncio, 'sleep', new=AsyncMock()):
+            await self.b['_health_check_once']()
         self.assertEqual(self.b['tg_state']['phase'], 'ready')
         self.assertIsNone(self.b['tg_state']['err'])
         self.assertFalse(self.b['_session_alerted'])
 
     async def test_health_known_revoked_exception_vs_rpc_failure(self):
+        self.b['SESSION_PROBE_GRACE'] = 0
         self.b['client'].get_me.side_effect = Unauthorized()
-        await self.b['_health_check_once']()
-        await self.b['_health_check_once']()
+        with patch.object(asyncio, 'sleep', new=AsyncMock()):
+            for _ in range(3):
+                await self.b['_health_check_once']()
         self.assertEqual(self.b['tg_state']['phase'], 'error')
         self.b['client'].get_me.side_effect = RuntimeError('network')
-        await self.b['_health_check_once']()
+        with patch.object(asyncio, 'sleep', new=AsyncMock()):
+            await self.b['_health_check_once']()
         self.assertEqual(self.b['send_notify'].call_count, 1)
 
+    async def test_health_alert_is_deduped_within_six_hours(self):
+        self.b['SESSION_PROBE_GRACE'] = 0
+        self.b['client'].get_me.side_effect = Unauthorized()
+        with patch.object(asyncio, 'sleep', new=AsyncMock()):
+            for _ in range(3):
+                await self.b['_health_check_once']()
+        self.assertEqual(self.b['send_notify'].call_count, 1)
+        # 面板重新登录会清掉运行态标记，但 6 小时内不允许再推同一条提醒。
+        self.b['_session_alerted'] = False
+        self.b['session_fail_streak'] = 0
+        with patch.object(asyncio, 'sleep', new=AsyncMock()):
+            for _ in range(3):
+                await self.b['_health_check_once']()
+        self.assertEqual(self.b['send_notify'].call_count, 1)
+        self.assertEqual(self.b['tg_state']['phase'], 'error')
+
     async def test_health_does_not_overwrite_logout_during_check(self):
+        self.b['SESSION_PROBE_GRACE'] = 0
         async def logout_during_check():
             self.b['client'] = None
             self.b['tg_state']['phase'] = 'idle'
             return None
         self.b['client'].get_me.side_effect = logout_during_check
-        await self.b['_health_check_once']()
+        with patch.object(asyncio, 'sleep', new=AsyncMock()):
+            await self.b['_health_check_once']()
         self.assertEqual(self.b['tg_state']['phase'], 'idle')
         self.b['send_notify'].assert_not_called()
 
@@ -710,6 +743,39 @@ class BackendBase(unittest.IsolatedAsyncioTestCase):
         after = self.b['conn'].execute("SELECT COUNT(*) FROM hits WHERE action='redpacket'").fetchone()[0]
         self.assertEqual(after, before)
         self.assertEqual(self.b['get_runtime']().auto_last_ts, {})
+
+    def _redpacket_event(self, mid, chat, click_answer):
+        button = SimpleNamespace(text='👆🏻 好運連連', data=b'red_envelope-abc',
+                                 click=AsyncMock(return_value=SimpleNamespace(message=click_answer)))
+        rows = [[button]]
+        msg = message(mid, '', buttons=rows)
+        return SimpleNamespace(message=msg, raw_text='', id=mid, chat_id=chat, is_group=True, out=False,
+                               get_buttons=AsyncMock(return_value=rows),
+                               sender=SimpleNamespace(id=9, username='bot', first_name='红包机器人', last_name=''))
+
+    async def test_redpacket_foreign_exclusive_popup_never_replies(self):
+        self.b['_running']['paused'] = False
+        await self.create(type='redpacket', target='', groups='-100557', name='红包',
+                          success_reply_enabled=1, success_reply_text='xxlb！', success_reply_delay=0,
+                          cooldown_unlimited=1)
+        for popup in ('ʕ•̫͡•ʔ 这是你的专属红包吗？', '恭喜！这是别人的专属红包，你无法领取'):
+            self.b['client'].send_message.reset_mock()
+            self.b['conn'].execute("DELETE FROM hits WHERE action='redpacket'")
+            await self.b['on_auto_event'](self._redpacket_event(210, '-100557', popup))
+            self.b['client'].send_message.assert_not_called()
+            row = self.b['conn'].execute("SELECT ok,reply FROM hits WHERE action='redpacket'").fetchone()
+            self.assertEqual(row[0], 0)
+            self.assertIn('领不了', row[1])
+
+    async def test_redpacket_confirmed_popup_replies(self):
+        self.b['_running']['paused'] = False
+        await self.create(type='redpacket', target='', groups='-100558', name='红包',
+                          success_reply_enabled=1, success_reply_text='xxlb！', success_reply_delay=0)
+        self.b['client'].send_message.reset_mock()
+        await self.b['on_auto_event'](self._redpacket_event(
+            211, '-100558', '🧧恭喜，你领取到了\n𝙈𝙖𝙠𝙠𝙖 ℙ𝕒𝕜𝕜𝕒 の 300积分'))
+        sent = [str(call.args[1]) for call in self.b['client'].send_message.await_args_list if len(call.args) > 1]
+        self.assertIn('xxlb！', ' '.join(sent))
 
     async def test_custom_group_trigger_queues_button_and_start_context(self):
         self.b['_running']['paused'] = False
