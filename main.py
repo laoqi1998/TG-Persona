@@ -34,6 +34,8 @@ import sys
 import time
 import os
 import gzip
+import importlib
+import importlib.util
 import subprocess
 import hashlib
 from urllib.parse import quote
@@ -66,6 +68,7 @@ try:
 except ImportError:  # 二维码是附加能力，缺少依赖时给出明确安装提示
     qrcode = None
 from telethon.extensions import markdown as telethon_markdown
+from telethon.tl import functions as tl_functions, types as tl_types
 from telethon.tl.functions.messages import SendReactionRequest
 from telethon.tl.types import DocumentAttributeFilename, ReactionEmoji
 
@@ -79,12 +82,22 @@ import data_migration
 import persona_store
 import persona_features
 import emby_keepalive
+import cf_signin
 from custom_workflow import (canonical_steps, canonical_trigger, group_matches, _has_extended_step,
                              parse_steps, parse_trigger, redact as redact_custom,
                              render_template, search_pattern, uses_credentials,
                              uses_default_target, uses_trigger_context, validate_template)
 from account_runtime import (AccountError, AccountRegistry, account_locked,
                              get_runtime, open_database, secure_directory, secure_files, use_runtime)
+
+
+def _to_thread(func, *args, **kwargs):
+    """兼容 Python 3.8：没有 asyncio.to_thread 时退回线程池执行。"""
+    if hasattr(asyncio, "to_thread"):
+        return asyncio.to_thread(func, *args, **kwargs)
+    loop = asyncio.get_event_loop()
+    return loop.run_in_executor(None, lambda: func(*args, **kwargs))
+
 
 BASE = Path(__file__).resolve().parent
 _MIGRATION_BOOT = data_migration.prepare_startup_restore(BASE)
@@ -11547,50 +11560,133 @@ async def emby_keepalive_loop():
         emby_keepalive.cancel_all(key)
 
 
+_SESSION_DEAD_ERRORS = ("AuthKeyUnregisteredError", "SessionRevokedError",
+                        "UserDeactivatedError", "UserDeactivatedBanError")
+_SESSION_DUP_ERRORS = ("AuthKeyDuplicatedError",)
+
+
 async def _session_probe(client):
-    """授权探测：先确认连接，再 get_me。返回 ok / dead / transient。"""
+    """授权探测：直接请求 GetFullUser，不用 get_me。
+
+    telethon 的 get_me() 会把所有 UnauthorizedError 吞成 None（AuthKeyUnregistered、
+    AuthKeyDuplicated、SessionRevoked 全都变成 None），于是提醒里永远只有
+    「get_me=None」，既分不清是真失效还是同一份 session 在别处登录，也没法排错。
+    这里改成发原始请求，把真实异常类型、耗时、连接状态一并带出去。
+    返回 (status, detail, info)，status: ok / dead / duplicated / transient / ambiguous
+    """
+    started = time.monotonic()
+    info = {"connected": None, "reconnected": False, "elapsed": 0.0}
     try:
-        if hasattr(client, "is_connected") and not client.is_connected():
+        if hasattr(client, "is_connected"):
+            info["connected"] = bool(client.is_connected())
+        if not info["connected"]:
             await asyncio.wait_for(client.connect(), timeout=15)
-        me = await asyncio.wait_for(client.get_me(), timeout=20)
+            info["reconnected"] = True
+        response = await asyncio.wait_for(
+            client(tl_functions.users.GetFullUserRequest(id=tl_types.InputUserSelf())),
+            timeout=20)
     except Exception as error:
-        dead_types = tuple(cls for name in ("AuthKeyUnregisteredError", "SessionRevokedError",
-                                             "UserDeactivatedError", "UserDeactivatedBanError",
-                                             "AuthKeyDuplicatedError")
-                           if isinstance((cls := getattr(errors, name, None)), type))
-        if dead_types and isinstance(error, dead_types):
-            return "dead", type(error).__name__
-        return "transient", type(error).__name__
-    if me is None:
-        return "dead", "get_me=None"
-    return "ok", me
+        info["elapsed"] = round(time.monotonic() - started, 1)
+        name = type(error).__name__
+        info["error"] = name
+        info["message"] = str(error)[:160]
+        if name in _SESSION_DEAD_ERRORS:
+            return "dead", name, info
+        if name in _SESSION_DUP_ERRORS:
+            return "duplicated", name, info
+        return "transient", name, info
+    info["elapsed"] = round(time.monotonic() - started, 1)
+    users = list(getattr(response, "users", None) or [])
+    user = users[0] if users else None
+    if user is None:
+        info["error"] = "empty"
+        return "ambiguous", "响应里没有用户信息", info
+    if getattr(user, "deleted", False):
+        return "dead", "账号已注销", info
+    info["user_id"] = getattr(user, "id", None)
+    return "ok", user, info
 
 
-SESSION_PROBE_GRACE = 180
+def _session_probe_note(runtime, status, detail, info):
+    """把探测结果落到运行时状态与面板日志，出问题时能看到原因而不是只有一句 get_me=None。"""
+    record = {"ts": int(time.time()), "status": status,
+              "detail": "正常" if status == "ok" else str(detail)[:120],
+              "error": str(info.get("error") or ""), "message": str(info.get("message") or "")[:160],
+              "elapsed": info.get("elapsed"), "connected": info.get("connected")}
+    try:
+        runtime.session_probe = record
+    except Exception:
+        pass
+    if status == "ok":
+        return record
+    label = str(getattr(runtime, "label", "") or runtime.id)
+    log.warning("会话自检未通过 账号=%s 状态=%s 原因=%s 耗时=%ss 连接=%s",
+                label, status, detail, info.get("elapsed"), info.get("connected"))
+    last = float(getattr(runtime, "session_probe_logged_at", 0.0) or 0.0)
+    if time.time() - last < 300:
+        return record
+    runtime.session_probe_logged_at = time.time()
+    reason = {"dead": "授权已失效", "duplicated": "会话被别处接管",
+              "transient": "连接异常", "ambiguous": "响应异常"}.get(status, status)
+    try:
+        add_hit("anomaly", False, content="会话自检 · %s" % reason,
+                reply=("%s（%s）" % (detail, info.get("message") or ""))[:300].strip(),
+                grp_name="账号自检", sender=label,
+                detail={"kind": "session_probe", "status": status, "detail": record["detail"],
+                        "error": record["error"], "message": record["message"],
+                        "elapsed": record["elapsed"], "connected": record["connected"]})
+    except Exception:
+        log.debug("会话自检日志写入失败", exc_info=True)
+    return record
+
+
+def _session_alert_text(runtime, status, detail, info):
+    label = str(getattr(runtime, "label", "") or runtime.id)
+    if status == "duplicated":
+        body = ("账号 %s 的会话被另一处登录接管（%s）。Telegram 会让同一份 session 只能在一处工作，"
+                "两边互相踢就会反复掉线。请先停掉另一台机器/脚本上的同名账号再在面板登录；"
+                "如果只是本机重启前的旧连接，重新登录一次即可。" % (label, detail))
+    elif status == "dead":
+        body = ("账号 %s 的授权已失效（%s），服务端明确拒绝了这个会话，需要在面板重新登录。"
+                "若同一账号在别的机器/脚本上也登录了，会互相把旧会话踢掉。" % (label, detail))
+    else:
+        body = ("账号 %s 连续 3 次会话自检未通过（%s），请在面板确认登录状态。" % (label, detail))
+    if info.get("message"):
+        body += "\n错误原文：%s" % str(info["message"])[:160]
+    return "⚠️ TG 会话失效", body
 
 
 @account_locked
 async def _health_check_once():
-    """用 get_me 做严格授权探测；连续三次确认未授权才判定失效。
+    """用原始请求做严格授权探测；连续三次确认未授权才判定失效。
 
-    get_me() 只在会话真的失效时返回 None。为了避免网络抖动、服务重启、
-    会话文件正在写入这些情况误报「会话失效」：失败后 5 秒再复核一次，
-    仍失败才计数；要连续 3 次确认才推送提醒，同账号 6 小时内不重复推送。
+    判定分级：真失效（AuthKeyUnregistered / SessionRevoked / 账号注销）计入连续失败；
+    会话被别处接管（AuthKeyDuplicated）单列一类，提醒话术不同，因为处理办法不是简单重登；
+    网络/代理/RPC 异常算临时故障，只记日志不复位；响应异常记为待确认。
+    要连续 3 次确认才推送提醒，同账号 6 小时内不重复推送。
     """
     runtime = get_runtime()
     checked_client = runtime.client
-    if checked_client is None or runtime.tg_state["phase"] not in ("ready", "error"):
+    if checked_client is None:
+        # 启动首连失败过的账号在这里补连一次，成功就正常往下走（finish_login 会重启各循环）。
+        if runtime.tg_state["phase"] == "error":
+            try:
+                await ensure_client()
+            except Exception as error:  # noqa: BLE001
+                log.debug("补连账号 %s 仍然失败: %s", runtime.id, str(error)[:120])
+        return
+    if runtime.tg_state["phase"] not in ("ready", "error"):
         return
     # 刚启动/刚登录的阶段先不做严格判定：此时连接和会话文件都还在初始化，
-    # 一上来就 get_me 很容易被误判成失效。
+    # 一上来就探很容易被误判成失效。
     started = float(getattr(runtime, "started_at", 0.0) or 0.0)
     if not started:
         runtime.started_at = started = time.time()
     if time.time() - started < SESSION_PROBE_GRACE:
         runtime.session_retry_at = time.monotonic() + 30
         return
-    status, detail = await _session_probe(checked_client)
-    if status == "dead":
+    status, detail, info = await _session_probe(checked_client)
+    if status in ("dead", "duplicated"):
         # 自愈：彻底断开再重连（只调 connect 时连接对象还在，等于没重连），
         # 重连后隔 10 秒再独立探一次，两次都死才计数。
         try:
@@ -11603,31 +11699,39 @@ async def _health_check_once():
             await asyncio.wait_for(checked_client.connect(), timeout=15)
         except Exception:
             pass
-        retry_status, retry_detail = await _session_probe(checked_client)
-        if retry_status != "dead":
-            status, detail = retry_status, retry_detail
+        retry_status, retry_detail, retry_info = await _session_probe(checked_client)
+        if retry_status not in ("dead", "duplicated"):
+            status, detail, info = retry_status, retry_detail, retry_info
         else:
             try:
                 await asyncio.sleep(10)
-                retry_status, retry_detail = await _session_probe(checked_client)
+                retry_status, retry_detail, retry_info = await _session_probe(checked_client)
             except Exception:
-                retry_status, retry_detail = "dead", detail
-            if retry_status != "dead":
-                status, detail = retry_status, retry_detail
+                retry_status = "dead"
+            if retry_status not in ("dead", "duplicated"):
+                status, detail, info = retry_status, retry_detail, retry_info
+            else:
+                status, detail, info = retry_status, retry_detail, retry_info
     # 心跳期间用户可能退出/重新登录;不能覆盖新客户端的状态。
     if runtime.client is not checked_client or runtime.tg_state["phase"] not in ("ready", "error"):
         return
+    _session_probe_note(runtime, status, detail, info)
     if status == "transient":
         runtime.tg_state["health_error"] = "临时连接异常: %s" % detail
         runtime.session_retry_at = time.monotonic() + 15
         log.debug("心跳临时故障: %s", detail)
         return
-    if status == "dead":
+    if status == "ambiguous":
+        # 拿到了响应但里面没有用户信息，说明服务端态度不明；只标记待确认，不清零也不升级。
+        runtime.tg_state["health_error"] = "会话自检待确认: %s" % detail
+        runtime.session_retry_at = time.monotonic() + 20
+        return
+    if status in ("dead", "duplicated"):
         streak = int(getattr(runtime, "session_fail_streak", 0) or 0) + 1
         runtime.session_fail_streak = streak
         runtime.session_retry_at = time.monotonic() + 5
         if streak < 3:
-            runtime.tg_state["health_error"] = "授权复核中（%d/3）" % streak
+            runtime.tg_state["health_error"] = "授权复核中（%d/3，%s）" % (streak, detail)
             log.warning("授权探测未通过（%s/%s，%s），5 秒后自动复核", streak, 3, detail)
             return
         runtime.tg_state["phase"] = "error"
@@ -11649,11 +11753,9 @@ async def _health_check_once():
                     set_setting(alert_key, str(now_ts))
                 except Exception:
                     pass
-                label = str(getattr(runtime, "label", "") or runtime.id)
-                send_notify("⚠️ TG 会话失效",
-                            "账号 %s 连续 3 次授权确认失败（%s）,请打开面板重新登录。"
-                            "若同一账号在别的机器/脚本上也登录了，会互相把旧会话踢掉。" % (label, detail))
-                log.warning("会话失效,已推送提醒 账号=%s", label)
+                title, body = _session_alert_text(runtime, status, detail, info)
+                send_notify(title, body)
+                log.warning("会话失效,已推送提醒 账号=%s 原因=%s", runtime.id, detail)
             else:
                 log.warning("会话失效,6 小时内已提醒过,本次不再推送 账号=%s", runtime.id)
         return
@@ -11864,8 +11966,11 @@ async def lifespan(app):
             except Exception as error:
                 if runtime.client is not None:
                     runtime.tg_state.update(phase="error", err="自动连接暂时失败,后台继续复查")
-                log.warning("账号 %s 自动登录失败: %s", runtime.id, type(error).__name__)
-            if runtime.client is not None and (runtime.health_task is None or runtime.health_task.done()):
+                log.warning("账号 %s 自动登录失败: %s: %s", runtime.id, type(error).__name__,
+                            str(getattr(error, "detail", "") or error)[:200])
+            # 健康检查无条件起：启动首连失败时 client 还是 None，如果没有这个循环，
+            # 账号会一直卡在未登录，直到某次别的动作把它带起来。
+            if runtime.health_task is None or runtime.health_task.done():
                 runtime.health_task = runtime.spawn(health_loop())
 
     try:
@@ -11873,6 +11978,10 @@ async def lifespan(app):
         await asyncio.gather(*(restore(runtime) for runtime in account_registry.accounts.values()))
         data_migration.finish_startup_restore(BASE)
         _cleanup_migration_stages(startup=True)
+        try:
+            _cf_prune_shots()
+        except Exception:  # noqa: BLE001
+            pass
         try:
             if not _friends_path().exists():
                 _sync_friends_md()
@@ -11887,13 +11996,17 @@ async def lifespan(app):
         pending_cleanup_task = asyncio.create_task(cleanup_pending_accounts())
         digest_task = asyncio.create_task(notify_digest_loop())
         proxy_task = asyncio.create_task(proxy_pro_watch_loop())
+        # CF 签到定时器跟服务一起起：它只看「到点没到点」，不依赖手动登录那次 spawn，
+        # 否则重启后自动签到会静默停掉。
+        cf_task = asyncio.create_task(cf_schedule_loop())
         yield
     finally:
         for task in (locals().get("backup_task"), locals().get("unified_task"),
                      locals().get("knowledge_task"), locals().get("friends_task"),
                      locals().get("flock_task"),
                      locals().get("feedback_task"), locals().get("pending_cleanup_task"),
-                     locals().get("digest_task"), locals().get("proxy_task")):
+                     locals().get("digest_task"), locals().get("proxy_task"),
+                     locals().get("cf_task")):
             try:
                 task.cancel()
             except AttributeError:
@@ -12270,10 +12383,154 @@ QR_LOGIN_TTL = 55
 QR_SESSION_MAX_AGE = 600
 tg_qr_sessions = {}
 
+# ---------------- 依赖自检与后台安装 ----------------
+# 面板按需安装可选依赖：安装进程用 start_new_session 脱离 uvicorn，
+# 关页面、切账号、甚至面板重启都不会中断；装完直接热加载，不用重启服务。
+DEPS_TABLE = [
+    ("qrcode", "qrcode[pil]>=7.4", "扫码登录二维码"),
+    ("PIL", "qrcode[pil]>=7.4", "二维码图片编码"),
+    ("ddddocr", "ddddocr>=1.4.11", "验证码识别"),
+    ("playwright", "playwright>=1.40", "CF 验证签到浏览器"),
+    ("httpx", "httpx>=0.27", "通知与 AI 请求"),
+    ("yaml", "PyYAML>=6.0", "配置文件读写"),
+    ("cryptography", "cryptography>=42.0", "凭据加密"),
+    ("regex", "regex>=2024.0.0", "文本规则匹配"),
+    ("socks", "python-socks[asyncio]>=2.4", "代理出口"),
+]
+DEPS_MODULES = {row[0] for row in DEPS_TABLE}
+
+
+def deps_dir():
+    path = DATA / "deps"
+    path.mkdir(mode=0o700, exist_ok=True)
+    return path
+
+
+def dep_available(module):
+    try:
+        return importlib.util.find_spec(module) is not None
+    except Exception:
+        return False
+
+
+def deps_missing(names=None):
+    want = None
+    if names:
+        want = {str(name).strip() for name in names if str(name).strip()}
+    rows, seen = [], set()
+    for module, spec, label in DEPS_TABLE:
+        if not module or module in seen:
+            continue
+        if want is not None and module not in want:
+            continue
+        seen.add(module)
+        if dep_available(module):
+            continue
+        rows.append({"module": module, "package": spec, "label": label})
+    return rows
+
+
+def deps_paths():
+    base = deps_dir()
+    return {"log": base / "install.log", "exit": base / "install.exit",
+            "job": base / "install.json"}
+
+
+def deps_install_state():
+    paths = deps_paths()
+    job = {}
+    try:
+        job = json.loads(paths["job"].read_text(encoding="utf-8"))
+    except Exception:
+        job = {}
+    if not job:
+        return {"state": "idle", "specs": []}
+    started = int(job.get("started") or time.time())
+    out = {"state": "running", "specs": list(job.get("specs") or []),
+           "started": started, "elapsed": max(0, int(time.time() - started))}
+    if paths["exit"].exists():
+        try:
+            code = int((paths["exit"].read_text(encoding="utf-8") or "").strip() or -1)
+        except Exception:
+            code = -1
+        out["state"] = "done" if code == 0 else "failed"
+        out["exit_code"] = code
+    else:
+        pid = int(job.get("pid") or 0)
+        alive = False
+        if pid > 0:
+            try:
+                os.kill(pid, 0)
+                alive = True
+            except Exception:
+                alive = False
+        if not alive:
+            out["state"] = "failed"
+            out["exit_code"] = -1
+            out["reason"] = "安装进程已退出但没有写回结果，请查看日志"
+    try:
+        text = paths["log"].read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        text = ""
+    out["log_tail"] = text[-1500:]
+    return out
+
+
+def deps_install_start(names):
+    specs = []
+    for row in deps_missing(names):
+        if row["package"] not in specs:
+            specs.append(row["package"])
+    if not specs:
+        return {"ok": True, "started": False, "specs": [],
+                "state": deps_install_state()}
+    state = deps_install_state()
+    if state.get("state") == "running":
+        raise HTTPException(409, "依赖正在安装中，请稍候再看进度")
+    paths = deps_paths()
+    for key in ("log", "exit", "job"):
+        try:
+            paths[key].unlink()
+        except OSError:
+            pass
+    python = BASE / "venv" / "bin" / "python"
+    if not python.exists():
+        python = Path(sys.executable)
+    command = '"%s" -m pip install --upgrade %s >> "%s" 2>&1; echo $? > "%s"' % (
+        python, " ".join(specs), paths["log"], paths["exit"])
+    try:
+        process = subprocess.Popen(["/bin/sh", "-c", command], cwd=str(BASE),
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, start_new_session=True,
+                                   close_fds=True)
+    except Exception as error:
+        raise HTTPException(500, "无法启动安装进程: %s" % error)
+    job = {"pid": process.pid, "started": int(time.time()), "specs": specs}
+    try:
+        paths["job"].write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
+        os.chmod(paths["job"], 0o600)
+    except OSError:
+        pass
+    return {"ok": True, "started": True, "specs": specs, "pid": process.pid,
+            "state": deps_install_state()}
+
+
+def deps_reload_optional():
+    """装完依赖后把模块重新导进当前进程，避免要求用户重启服务。"""
+    global qrcode
+    if qrcode is not None:
+        return
+    try:
+        importlib.invalidate_caches()
+        qrcode = importlib.import_module("qrcode")
+    except Exception:
+        pass
+
 
 def qr_png_data_url(text):
     if qrcode is None:
-        raise HTTPException(500, "缺少 qrcode 依赖，请先安装 qrcode")
+        raise HTTPException(500, "缺少 qrcode 依赖：在登录页点「安装依赖」可自动补齐，"
+                                 "或执行 venv/bin/pip install -r requirements.txt")
     qr = qrcode.QRCode(version=1, error_correction=qrcode.constants.ERROR_CORRECT_L,
                        box_size=6, border=2)
     qr.add_data(text)
@@ -12448,6 +12705,46 @@ class QrRef(BaseModel):
 class QrPassword(BaseModel):
     qr_id: str
     password: str
+
+
+@app.get("/api/deps")
+async def deps_status(need: str = ""):
+    names = [name for name in re.split(r"[,\s]+", str(need or "")) if name]
+    unknown = [name for name in names if name not in DEPS_MODULES]
+    if unknown:
+        raise HTTPException(400, "未知依赖: " + ", ".join(unknown[:5]))
+    return {"missing": deps_missing(names or None), "install": deps_install_state()}
+
+
+@app.get("/api/deps/install")
+async def deps_install_status():
+    state = deps_install_state()
+    if state.get("state") == "done":
+        deps_reload_optional()
+    return state
+
+
+@app.post("/api/deps/install")
+async def deps_install(body: dict):
+    body = body or {}
+    raw = body.get("modules")
+    if raw is None:
+        raw = ["qrcode", "PIL"]
+    if not isinstance(raw, list):
+        raise HTTPException(400, "modules 需要数组")
+    names = []
+    for item in raw:
+        name = str(item or "").strip()
+        if not name:
+            continue
+        if name not in DEPS_MODULES:
+            raise HTTPException(400, "未知依赖: " + name[:32])
+        if name not in names:
+            names.append(name)
+    if not names:
+        raise HTTPException(400, "没有指定要安装的依赖")
+    result = deps_install_start(names)
+    return result
 
 
 @app.post("/api/tg/qr/start")
@@ -12693,7 +12990,7 @@ async def finish_login(me=None):
                         ("housekeeping_task", housekeeping_loop), ("health_task", health_loop),
                         ("ai_learning_task", ai_learning_loop), ("durable_task", durable_tasks_loop),
                         ("summary_task", summary_loop)):
-        task = getattr(runtime, name)
+        task = getattr(runtime, name, None)
         if task is None or task.done():
             setattr(runtime, name, runtime.spawn(loop()))
     log.info("账号 %s 已登录: %s (id=%s)", runtime.id, runtime.tg_state["me"]["name"], me.id)
@@ -14586,6 +14883,535 @@ async def run_web_signin(wid: int):
     return {"result": result}
 
 
+# ---------------- CF 验证签到（Telegram 小程序 + Cloudflare Turnstile） ----------------
+
+CF_SHOTS = DATA / "cf_shots"
+CF_SHOT_RE = re.compile(r"cf-[0-9]{8}-[0-9]{6}-[a-z0-9-]+\.png")
+
+
+def _cf_guard():
+    """懒加载一把锁：避免模块级 asyncio 对象在导入期绑定事件循环。"""
+    lock = globals().get("_cf_lock")
+    if lock is None:
+        lock = asyncio.Lock()
+        globals()["_cf_lock"] = lock
+    return lock
+
+
+def _cf_targets():
+    return cf_signin.load_targets(get_setting("cf_targets"))
+
+
+def _cf_store(rows):
+    set_setting("cf_targets", json.dumps(rows, ensure_ascii=False))
+
+
+def _cf_last():
+    try:
+        data = json.loads(get_setting("cf_last") or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _cf_payload():
+    last = {}
+    for key, value in _cf_last().items():
+        item = dict(value or {})
+        shots = item.get("shots") or []
+        item["shot_urls"] = ["/api/cf/shot/%s" % name for name in shots]
+        last[key] = item
+    targets = []
+    for target in _cf_targets():
+        row = dict(target)
+        row["last"] = last.get(target["id"]) or {}
+        targets.append(row)
+    return {"targets": targets, "last": last, "env": cf_signin.env_status(),
+            "presets": cf_signin.PRESETS, "busy": _cf_guard().locked(),
+            "queue": [{"id": key, "waiting": int(time.time() - ts)}
+                      for key, ts in list(CF_QUEUE.items())],
+            "run": _cf_run_snapshot()}
+
+
+@app.get("/api/cf")
+async def cf_state():
+    return _cf_payload()
+
+
+@app.post("/api/cf/targets")
+async def cf_save_target(body: dict):
+    body = body or {}
+    try:
+        row = cf_signin.normalize_target(body, existing_id=str(body.get("id") or ""))
+        rows = cf_signin.upsert_target(_cf_targets(), row)
+    except ValueError as error:
+        raise HTTPException(400, str(error))
+    _cf_store(rows)
+    return {"ok": True, "id": row["id"], **_cf_payload()}
+
+
+@app.post("/api/cf/targets/remove")
+async def cf_remove_target(body: dict):
+    target_id = str((body or {}).get("id") or "")
+    _cf_store(cf_signin.drop_target(_cf_targets(), target_id))
+    return {"ok": True, **_cf_payload()}
+
+
+def _cf_run_state():
+    """一次签到任务的运行状态（懒加载，页面关掉也继续跑）。"""
+    job = globals().get("_cf_run_job")
+    if job is None:
+        job = {"running": False, "id": "", "dry": False, "ok": None, "steps": [], "text": "",
+               "url": "", "signed": False, "shots": [], "started": 0, "finished": 0}
+        globals()["_cf_run_job"] = job
+    return job
+
+
+def _cf_run_snapshot():
+    job = _cf_run_state()
+    return {"running": job["running"], "id": job["id"], "dry": job["dry"], "ok": job["ok"],
+            "steps": list(job["steps"]), "text": job["text"], "url": job["url"],
+            "signed": job["signed"], "shots": list(job["shots"]),
+            "shot_urls": ["/api/cf/shot/%s" % name for name in job["shots"]],
+            "started": job["started"], "finished": job["finished"]}
+
+
+async def _cf_run_worker(target, target_id, dry, emit, runtime=None):
+    """真正的签到流程，跑在后台任务里：关掉网页也不会中断。"""
+    job = _cf_run_state()
+    result = {"ok": False, "text": "", "shots": []}
+    prepared = {}
+    try:
+        async with _cf_guard():
+            runtime = runtime or get_runtime()
+            emit("开始：%s（%s）" % (target.get("name") or target["bot"], target["bot"]))
+            emit("使用账号：%s" % ((runtime.tg_state.get("me") or {}).get("username") or runtime.id))
+            async with runtime.lifecycle():
+                with use_runtime(runtime):
+                    prepared = await asyncio.wait_for(
+                        cf_signin.prepare(runtime.client, target, emit, allow_click=not dry),
+                        timeout=CF_PREPARE_TIMEOUT)
+            job["url"] = str(prepared.get("url") or "")
+            job["signed"] = bool(prepared.get("signed"))
+            if prepared.get("direct"):
+                emit("完成：这个站的签到按钮是回调直签，已直接签到")
+                result = {"ok": True, "text": prepared.get("text") or "已直接签到", "shots": []}
+            elif dry:
+                emit("仅取地址，不打开浏览器")
+                emit("签名参数：%s" % ("有" if prepared["signed"] else "无"))
+                result = {"ok": True, "text": "", "shots": []}
+            else:
+                proxy = proxy_for_account(runtime.id)
+                # 上次被服务端判「请求异常」的站，这轮必须先拿到 cf_clearance 才许点
+                prev = (_cf_last() or {}).get(target_id) or {}
+                if "请求异常" in str(prev.get("text") or ""):
+                    target["_need_clearance"] = True
+                    emit("上次缺通行证被拒，这次先等 cf_clearance 再点")
+                result = await asyncio.wait_for(
+                    cf_signin.run_browser(prepared["url"], target, proxy, emit, shot_dir=str(CF_SHOTS)),
+                    timeout=CF_RUN_TIMEOUT)
+    except asyncio.TimeoutError:
+        emit("超时：这一步超过 %d 秒，已中止" % CF_RUN_TIMEOUT)
+        result = {"ok": False, "text": "执行超时", "shots": []}
+    except Exception as error:  # noqa: BLE001
+        emit("失败：%s" % str(error))
+        result = {"ok": False, "text": str(error)[:300], "shots": []}
+    finally:
+        shots = [name for name in (result.get("shots") or []) if name]
+        job["shots"] = shots
+        forced = str(job.pop("forced", "") or "")
+        job["text"] = (forced or str(result.get("text") or ""))[:400]
+        job["ok"] = False if forced else bool(result.get("ok"))
+        job["running"] = False
+        job["finished"] = int(time.time())
+        try:
+            last = _cf_last()
+            prev = last.get(target_id) or {}
+            today = now_local().strftime("%Y-%m-%d")
+            tries = int(prev.get("tries") or 0) + 1 if prev.get("day") == today else 1
+            last[target_id] = {"ts": int(time.time()), "ok": bool(result.get("ok")),
+                               "text": str(result.get("text") or "")[:400], "shots": shots,
+                               "dry": dry, "day": today, "tries": tries,
+                               "steps": job["steps"][-12:]}
+            set_setting("cf_last", json.dumps(last, ensure_ascii=False))
+            _cf_prune_shots()
+        except Exception:  # noqa: BLE001
+            pass
+        if not dry:
+            def _write_cf_hit():
+                site = str(target.get("name") or target.get("bot") or "")
+                ok_flag = bool(job.get("ok"))
+                reason = (job.get("text") or "")[:300] or ("已签到" if ok_flag else "未签到成功")
+                me = ((runtime.tg_state.get("me") if runtime else {}) or {})
+                add_hit("signin", ok_flag,
+                        content=("CF 验证签到 · %s · %s" % (site, "成功" if ok_flag else "失败"))[:500],
+                        reply=reason,
+                        grp_name=site[:100],
+                        sender=str(me.get("username") or "")[:80],
+                        detail={"task": "CF 验证签到", "bot": target.get("bot"), "site": site,
+                                "cf": True, "account": getattr(runtime, "id", "") if runtime else "",
+                                "shots": shots, "url": str(job.get("url") or "")[:300],
+                                "reason": reason})
+            try:
+                if runtime is not None and not getattr(runtime, "closing", False):
+                    with use_runtime(runtime):
+                        _write_cf_hit()
+                else:
+                    _write_cf_hit()
+            except Exception as error:  # noqa: BLE001
+                log.warning("CF 签到写日志失败：%s", error)
+
+
+def _cf_prune_shots():
+    """只保留每个目标最近一次的截图，避免截图目录无限增长。"""
+    try:
+        keep = set()
+        for value in (_cf_last() or {}).values():
+            keep.update((value or {}).get("shots") or [])
+        if not CF_SHOTS.exists():
+            return 0
+        removed = 0
+        for path in CF_SHOTS.glob("cf-*.png"):
+            if path.name in keep:
+                continue
+            try:
+                path.unlink()
+                removed += 1
+            except OSError:
+                pass
+        if removed:
+            log.info("CF 签到清理旧截图 %d 张（每个目标只留最近一次）", removed)
+        return removed
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _cf_force_stop(reason):
+    """卡死兜底：结束当前任务、取消后台协程、清掉残留浏览器，别让它占着锁。"""
+    job = _cf_run_state()
+    job["forced"] = str(reason)
+    if job.get("running"):
+        job["running"] = False
+        job["ok"] = False
+        job["text"] = str(reason)[:300]
+        job["finished"] = int(time.time())
+        steps = job.setdefault("steps", [])
+        steps.append({"t": time.strftime("%H:%M:%S"), "msg": str(reason)[:300]})
+        if len(steps) > 400:
+            del steps[:100]
+    task = globals().get("_cf_task")
+    if task is not None and not task.done():
+        try:
+            task.cancel()
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        cf_signin.sweep_stale_chrome()
+    except Exception:  # noqa: BLE001
+        pass
+    return job
+
+
+async def _cf_watchdog(target_id, task):
+    """独立看门狗：任务再久也不许无限占着，到点强杀并留痕。"""
+    started = time.monotonic()
+    while True:
+        await asyncio.sleep(10)
+        job = _cf_run_state()
+        if job.get("id") != target_id or not job.get("running") or task.done():
+            return
+        if time.monotonic() - started >= CF_HARD_TIMEOUT:
+            _cf_force_stop("超过 %d 秒没结束，判定卡死，已强制收尾" % CF_HARD_TIMEOUT)
+            log.warning("CF 签到卡死强制收尾：%s", target_id)
+            return
+
+
+def _cf_start(target, dry, runtime=None):
+    """重置运行态并把签到交给后台任务；路由和定时都用这一个入口。"""
+    job = _cf_run_state()
+    job.update({"running": True, "id": target["id"], "dry": dry, "ok": None, "steps": [],
+                "text": "", "url": "", "signed": False, "shots": [],
+                "started": int(time.time()), "finished": 0})
+
+    def emit(message):
+        steps = job["steps"]
+        steps.append({"t": time.strftime("%H:%M:%S"), "msg": str(message)[:300]})
+        if len(steps) > 400:
+            del steps[:100]
+
+    task = asyncio.create_task(_cf_run_worker(target, target["id"], dry, emit, runtime))
+    globals()["_cf_task"] = task
+    asyncio.create_task(_cf_watchdog(target["id"], task))
+    return job
+
+
+def _cf_start(target, dry, runtime=None):
+    """重置运行态并把签到交给后台任务；路由和定时都用这一个入口。"""
+    job = _cf_run_state()
+    job.update({"running": True, "id": target["id"], "dry": dry, "ok": None, "steps": [],
+                "text": "", "url": "", "signed": False, "shots": [],
+                "started": int(time.time()), "finished": 0})
+
+    def emit(message):
+        steps = job["steps"]
+        steps.append({"t": time.strftime("%H:%M:%S"), "msg": str(message)[:300]})
+        if len(steps) > 400:
+            del steps[:100]
+
+    task = asyncio.create_task(_cf_run_worker(target, target["id"], dry, emit, runtime))
+    globals()["_cf_task"] = task
+    asyncio.create_task(_cf_watchdog(target["id"], task))
+    return job
+
+
+def _cf_mark_skip(target_id, reason):
+    """排队等不到：记一笔跳过，面板能看见原因，也计入当天次数。"""
+    last = _cf_last()
+    today = now_local().strftime("%Y-%m-%d")
+    prev = last.get(target_id) or {}
+    tries = int(prev.get("tries") or 0) + 1 if prev.get("day") == today else 1
+    last[target_id] = {"ts": int(time.time()), "ok": False, "text": str(reason)[:400],
+                       "shots": prev.get("shots") or [], "dry": False, "day": today,
+                       "tries": tries, "skipped": True,
+                       "steps": (prev.get("steps") or [])[-8:]}
+    try:
+        set_setting("cf_last", json.dumps(last, ensure_ascii=False))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+CF_RETRY_GAP = 900         # 自动签到失败后 15 分钟再试
+CF_MAX_TRIES = 2           # 一天最多自动试 2 次
+CF_PREPARE_TIMEOUT = 60    # 取小程序地址这一段的上限
+CF_RUN_TIMEOUT = 300       # 单次浏览器流程上限：5 分钟签不下来基本就是签不了
+CF_HARD_TIMEOUT = 300      # 整个任务超过 5 分钟判定卡死，强杀收尾
+CF_QUEUE = {}              # target_id -> 开始排队的时间戳（只用于面板显示，不设额外上限）
+
+
+def cf_schedule_tick():
+    """每分钟看一眼：到点的目标自动签一次。窗口内落点固定，重启不漂移。"""
+    if get_runtime() is None:
+        return
+    job = _cf_run_state()
+    # 卡死自检：上一个跑超时了就先收尾，别让整天的排期都堵在它身上
+    started = int(job.get("started") or 0)
+    if job.get("running") and started and (time.time() - started) > CF_HARD_TIMEOUT:
+        _cf_force_stop("上一个任务超过 %d 秒没结束，已强制收尾" % CF_HARD_TIMEOUT)
+        job = _cf_run_state()
+    busy = _cf_guard().locked() or bool(job.get("running"))
+    current = now_local()
+    today = current.strftime("%Y-%m-%d")
+    nowm = current.hour * 60 + current.minute
+    last = _cf_last()
+    for target in _cf_targets():
+        if not target.get("auto"):
+            continue
+        rec = last.get(target["id"]) or {}
+        tries = int(rec.get("tries") or 0) if rec.get("day") == today else 0
+        if rec.get("day") == today:
+            if rec.get("ok"):
+                continue
+            if tries >= CF_MAX_TRIES:
+                continue
+            if (int(time.time()) - int(rec.get("ts") or 0)) < CF_RETRY_GAP:
+                continue
+        if nowm < cf_signin.plan_minute(target, today):
+            CF_QUEUE.pop(target["id"], None)
+            continue
+        if busy:
+            # 到点了但上一个还没跑完：排队等它结束。上一个最多 CF_HARD_TIMEOUT 秒必被强杀，
+            # 所以排队是有界的；这里只记开始时间给面板显示，不做额外跳过。
+            CF_QUEUE.setdefault(target["id"], time.time())
+            continue
+        CF_QUEUE.pop(target["id"], None)
+        try:
+            _cf_start(target, False)
+            log.info("CF 签到到点自动执行：%s", target.get("name") or target.get("bot"))
+        except Exception:
+            log.exception("CF 签到自动执行失败")
+        break
+
+
+async def cf_schedule_loop():
+    while True:
+        try:
+            cf_schedule_tick()
+        except Exception:
+            log.exception("CF 签到定时循环异常")
+        await asyncio.sleep(60)
+
+
+@app.post("/api/cf/run")
+async def cf_run(body: dict):
+    body = body or {}
+    target_id = str(body.get("id") or "")
+    dry = bool(body.get("dry"))
+    target = next((item for item in _cf_targets() if item["id"] == target_id), None)
+    if not target:
+        raise HTTPException(404, "目标不存在，请先保存")
+    runtime = get_runtime()
+    account_id = str(body.get("account") or "")
+    if account_id and account_id != runtime.id:
+        picked = account_registry.accounts.get(account_id)
+        if picked is None or picked.closing:
+            raise HTTPException(404, "账号不存在")
+        runtime = picked
+    if runtime.client is None or runtime.tg_state["phase"] != "ready":
+        raise HTTPException(409, "这个账号的 TG 还没登录")
+    if _cf_guard().locked():
+        raise HTTPException(409, "已有一次 CF 签到在执行")
+    job = _cf_run_state()
+    if job["running"]:
+        raise HTTPException(409, "已有一次 CF 签到在执行")
+
+    _cf_start(target, dry, runtime)
+    return {"started": True, "job": _cf_run_snapshot()}
+
+
+@app.get("/api/cf/run/status")
+async def cf_run_status():
+    return {"job": _cf_run_snapshot(), **_cf_payload()}
+
+
+def _cf_env_job():
+    """安装任务的运行状态（懒加载，避免模块级可变对象）。"""
+    job = globals().get("_cf_env_state")
+    if job is None:
+        job = {"running": False, "target": "", "ok": None, "log": [], "started": 0,
+               "finished": 0, "stage": "", "percent": 0.0, "speed": "", "total": ""}
+        globals()["_cf_env_state"] = job
+    return job
+
+
+def _cf_env_set_stage(job, message):
+    for stage, keyword in (("playwright", "Playwright"), ("chromium", "Chrome"),
+                           ("xvfb", "Xvfb"), ("swap", "swap")):
+        if message.startswith("==") and keyword in message:
+            job["stage"] = stage
+            low, _ = cf_signin.stage_bounds(job.get("target"), stage)
+            if not job.get("percent") or job["percent"] < low:
+                job["percent"] = float(low)
+            break
+
+
+def _cf_env_note(message):
+    job = _cf_env_job()
+    text = str(message)
+    job["log"].append({"t": time.strftime("%H:%M:%S"), "msg": text[:300]})
+    if len(job["log"]) > 400:
+        del job["log"][:100]
+    _cf_env_set_stage(job, text)
+    info = cf_signin.parse_progress(text)
+    if info["speed"]:
+        job["speed"] = info["speed"]
+    if info["total"]:
+        job["total"] = info["total"]
+    if info["percent"] is not None and job.get("stage"):
+        low, high = cf_signin.stage_bounds(job.get("target"), job["stage"])
+        job["percent"] = round(low + (high - low) * info["percent"] / 100.0, 1)
+
+
+def _cf_env_snapshot():
+    job = _cf_env_job()
+    return {"running": job["running"], "target": job["target"], "ok": job["ok"],
+            "log": list(job["log"]), "started": job["started"], "finished": job["finished"],
+            "stage": job.get("stage", ""), "percent": job.get("percent", 0.0),
+            "speed": job.get("speed", ""), "total": job.get("total", "")}
+
+
+@app.get("/api/cf/env")
+async def cf_env_state():
+    status = await _to_thread(cf_signin.env_detail, str(BASE))
+    return {"status": status, "job": _cf_env_snapshot()}
+
+
+@app.post("/api/cf/env/install")
+async def cf_env_install(body: dict):
+    """按需安装浏览器环境：不装不影响其他功能，只有 CF 验证签到要用。"""
+    target = str((body or {}).get("target") or "all").strip().lower()
+    if target not in ("playwright", "chromium", "xvfb", "all"):
+        raise HTTPException(400, "安装项不正确")
+    job = _cf_env_job()
+    if job["running"]:
+        raise HTTPException(409, "已经有一个安装任务在执行")
+    job.update({"running": True, "target": target, "ok": None, "log": [],
+                "started": int(time.time()), "finished": 0, "stage": "", "percent": 0.0,
+                "speed": "", "total": ""})
+    _cf_env_note("开始安装：%s" % target)
+
+    def worker():
+        try:
+            result = cf_signin.install_env(target, _cf_env_note, str(BASE))
+            job["ok"] = bool(result.get("ok"))
+        except Exception as error:  # noqa: BLE001
+            _cf_env_note("安装失败：%s" % error)
+            job["ok"] = False
+        finally:
+            job["running"] = False
+            job["finished"] = int(time.time())
+            if job.get("ok"):
+                job["percent"] = 100.0
+                job["speed"] = ""
+
+    threading.Thread(target=worker, daemon=True).start()
+    return {"status": await _to_thread(cf_signin.env_detail, str(BASE)), "job": _cf_env_snapshot()}
+
+
+@app.post("/api/cf/env/swap")
+async def cf_env_swap(body: dict):
+    """内存小、swap 也小的时候，帮用户追加一块 swap（只加不 swapoff，避免把机器顶死）。"""
+    body = body or {}
+    mode = str(body.get("mode") or "add").strip().lower()
+    try:
+        size_gb = int(body.get("gb"))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "swap 大小不正确")
+    if mode == "set":
+        if size_gb < 0 or size_gb > 32:
+            raise HTTPException(400, "swap 总量只支持 0–32 GB")
+    elif mode == "add":
+        if size_gb not in (1, 2, 4):
+            raise HTTPException(400, "只支持加 1 / 2 / 4 GB")
+    else:
+        raise HTTPException(400, "swap 操作方式不对")
+    job = _cf_env_job()
+    if job["running"]:
+        raise HTTPException(409, "已经有一个安装任务在执行")
+    job.update({"running": True, "target": "swap", "ok": None, "log": [],
+                "started": int(time.time()), "finished": 0, "stage": "swap", "percent": 0.0,
+                "speed": "", "total": ""})
+    _cf_env_note(("开始调整 swap 到 %dGB" if mode == "set" else "开始追加 swap：%dGB") % size_gb)
+
+    def worker():
+        try:
+            if mode == "set":
+                result = cf_signin.set_swap(size_gb, _cf_env_note)
+            else:
+                result = cf_signin.add_swap(size_gb, _cf_env_note)
+            job["ok"] = bool(result.get("ok"))
+        except Exception as error:  # noqa: BLE001
+            _cf_env_note("调整 swap 失败：%s" % error)
+            job["ok"] = False
+        finally:
+            job["running"] = False
+            job["finished"] = int(time.time())
+            if job.get("ok"):
+                job["percent"] = 100.0
+
+    threading.Thread(target=worker, daemon=True).start()
+    return {"status": await _to_thread(cf_signin.env_detail, str(BASE)), "job": _cf_env_snapshot()}
+
+
+@app.get("/api/cf/shot/{name}")
+async def cf_shot(name: str):
+    if not CF_SHOT_RE.fullmatch(name or ""):
+        raise HTTPException(404, "截图不存在")
+    path = CF_SHOTS / name
+    if not path.exists():
+        raise HTTPException(404, "截图不存在")
+    return FileResponse(path)
+
+
 def _latest_auto_results():
     rows = get_account_db().execute(
         "SELECT ts,rule_id,ok,content,reply,detail,action FROM hits WHERE id IN "
@@ -14959,6 +15785,7 @@ def _pro_payload():
                    "local_port": n.get("local_port") or 0} for n in nodes],
         "ports": [{"id": n["id"], "name": n["name"], "port": n.get("local_port") or 0} for n in nodes],
         "active": proxy_active_id(),
+        "job": _pro_install_snapshot(),
     }
 
 
@@ -14977,21 +15804,62 @@ async def set_proxy_pro_kernel(body: dict):
     return _pro_payload()
 
 
+def _pro_install_job():
+    """内核安装任务：后台跑，关掉网页也不会中断。"""
+    job = globals().get("_pro_install_state")
+    if job is None:
+        job = {"running": False, "flavor": "", "ok": None, "log": [], "started": 0, "finished": 0}
+        globals()["_pro_install_state"] = job
+    return job
+
+
+def _pro_install_snapshot():
+    job = _pro_install_job()
+    return {"running": job["running"], "flavor": job["flavor"], "ok": job["ok"],
+            "log": list(job["log"]), "started": job["started"], "finished": job["finished"]}
+
+
 @app.post("/api/proxy/pro/install")
 async def install_proxy_pro_kernel():
     """点按钮才下载官方 release；装到项目自己的 relay 目录，不碰系统里的内核。"""
+    job = _pro_install_job()
+    if job["running"]:
+        raise HTTPException(409, "内核正在安装，等它跑完")
     flavor = proxy_pro_kernel()
-    try:
-        result = await asyncio.to_thread(proxy_kernel.install_kernel, BASE, flavor)
-    except Exception as error:
-        raise HTTPException(502, "安装失败：%s" % str(error)[:200]) from None
-    try:
-        proxy_pro_apply(force=True)
-    except Exception as error:
-        log.warning("Pro 内核启动失败: %s", error)
+    job.update({"running": True, "flavor": flavor, "ok": None, "log": [],
+                "started": int(time.time()), "finished": 0})
+
+    def note(message):
+        job["log"].append({"t": time.strftime("%H:%M:%S"), "msg": str(message)[:200]})
+        if len(job["log"]) > 200:
+            del job["log"][:50]
+
+    def worker():
+        try:
+            note("开始下载 %s" % flavor)
+            proxy_kernel.install_kernel(BASE, flavor)
+            note("下载解压完成，准备启动")
+            try:
+                proxy_pro_apply(force=True)
+            except Exception as error:  # noqa: BLE001
+                note("内核启动失败：%s" % error)
+            job["ok"] = True
+        except Exception as error:  # noqa: BLE001
+            note("安装失败：%s" % error)
+            job["ok"] = False
+        finally:
+            job["running"] = False
+            job["finished"] = int(time.time())
+
+    threading.Thread(target=worker, daemon=True).start()
     payload = _pro_payload()
-    payload["installed"] = result
+    payload["job"] = _pro_install_snapshot()
     return payload
+
+
+@app.get("/api/proxy/pro/install/status")
+async def proxy_pro_install_status():
+    return {"job": _pro_install_snapshot(), "pro": _pro_payload()}
 
 
 @app.post("/api/proxy/pro/nodes")
@@ -15056,7 +15924,7 @@ async def test_proxy_pro_node(body: dict):
         raise HTTPException(409, "内核没在跑，先安装/启动内核")
     started = time.time()
     try:
-        ip = await asyncio.to_thread(proxy_kernel.test_local_port, int(node["local_port"]))
+        ip = await _to_thread(proxy_kernel.test_local_port, int(node["local_port"]))
     except Exception as error:
         raise HTTPException(502, str(error)[:200]) from None
     return {"ok": True, "ip": ip, "ms": int((time.time() - started) * 1000),
@@ -15122,7 +15990,7 @@ async def fetch_proxy_sub(body: dict):
         raise HTTPException(400, "先选一个订阅或填链接")
     ua = proxy_kernel.ua_for(ua_key or "default", ua_custom)
     try:
-        nodes = await asyncio.to_thread(proxy_kernel.fetch_subscription, url, ua)
+        nodes = await _to_thread(proxy_kernel.fetch_subscription, url, ua)
     except Exception as error:
         raise HTTPException(502, str(error)[:200]) from None
     supported = [n for n in nodes if n.get("supported")]
@@ -16871,12 +17739,27 @@ def _rule_hit_total():
         return get_runtime().hits_count["total"]
 
 
+@app.post("/api/tg/probe")
+async def tg_probe():
+    """面板上手动跑一次会话自检，返回真实原因（不是 get_me=None 这种糊话）。"""
+    runtime = get_runtime()
+    client = runtime.client
+    if client is None:
+        raise HTTPException(400, "当前没有可检测的连接，请先登录")
+    status, detail, info = await _session_probe(client)
+    record = _session_probe_note(runtime, status, detail, info)
+    # ok 时 detail 是 telethon 的 User 对象，不能直接丢给 jsonable_encoder（里面带 bytes）。
+    text = "ok" if status == "ok" else str(detail)[:160]
+    return {"ok": status == "ok", "status": status, "detail": text, "probe": record}
+
+
 @app.get("/api/state")
 async def get_state():
     rules = get_account_db().execute("SELECT COUNT(*) c FROM rules WHERE enabled=1").fetchone()["c"]
     groups = get_account_db().execute("SELECT COUNT(*) c FROM watched_groups").fetchone()["c"]
     return {
         "tg": get_runtime().tg_state,
+        "session_probe": getattr(get_runtime(), "session_probe", None),
         "logged_in": get_runtime().tg_state["phase"] == "ready",
         "running": not get_runtime().running["paused"],
         "paused": get_runtime().running["paused"],
@@ -17202,12 +18085,24 @@ async def clear_logs(body: dict = None):
     return {"ok": True, "deleted": n, "mode": "days", "days": int(days)}
 
 
+# 日志分类分组：几种抢注任务共用同一个「抢注」分类
+_LOG_GROUPS = {"grab": ("grabcodes", "scheduled_register", "link_register", "button_register",
+                        "code_register", "cc_register")}
+
+
+def _log_group_alias(kind: str) -> str:
+    for group, names in _LOG_GROUPS.items():
+        if kind == group or kind in names:
+            return group
+    return kind
+
+
 def _log_counts():
-    counts = {"reply": 0, "signin": 0, "scheduled_register": 0, "grabcodes": 0, "redpacket": 0, "custom": 0,
-              "keepalive": 0, "link_register": 0, "button_register": 0, "code_register": 0, "cc_register": 0,
-              "ai_flock": 0, "emby": 0}
+    counts = {"reply": 0, "signin": 0, "grab": 0, "redpacket": 0, "custom": 0,
+              "keepalive": 0, "ai_flock": 0, "emby": 0}
+    alias = {name: group for group, names in _LOG_GROUPS.items() for name in names}
     for r in get_account_db().execute("SELECT action, COUNT(*) c FROM hits GROUP BY action").fetchall():
-        k = "reply" if r["action"] in ("reply", "react", "both") else r["action"]
+        k = "reply" if r["action"] in ("reply", "react", "both") else alias.get(r["action"], r["action"])
         if k in counts:
             counts[k] += r["c"]
     try:
@@ -17220,7 +18115,7 @@ def _log_counts():
 @app.get("/api/logs")
 async def get_logs(n: int = 60, kind: str = "", q: str = "", before: int = 0):
     """kind: reply(关键词回复) / signin / emby(观看保活) / ...;留空=全部"""
-    kind = (kind or "").strip()
+    kind = _log_group_alias((kind or "").strip())
     if kind == "emby":
         limit = min(max(1, n), 200)
         where, params = "1=1", []
@@ -17251,7 +18146,10 @@ async def get_logs(n: int = 60, kind: str = "", q: str = "", before: int = 0):
         return {"hits": out, "counts": _log_counts(), "has_more": len(out) == limit}
     if kind == "reply":
         where, params = "action IN ('reply','react','both')", []
-    elif kind in ("signin", "scheduled_register", "grabcodes", "redpacket", "custom", "keepalive", "link_register", "button_register", "code_register", "cc_register", "ai_flock"):
+    elif kind in _LOG_GROUPS:
+        names = list(_LOG_GROUPS[kind])
+        where, params = "action IN (%s)" % ",".join("?" * len(names)), names
+    elif kind in ("signin", "redpacket", "custom", "keepalive", "ai_flock"):
         where, params = "action=?", [kind]
     else:
         where, params = "1=1", []

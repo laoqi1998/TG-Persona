@@ -4,6 +4,9 @@
 """
 import ast
 import difflib
+import importlib
+import importlib.util
+from telethon.tl import functions as tl_functions, types as tl_types
 import gzip
 import asyncio
 import base64
@@ -33,6 +36,7 @@ import time
 from types import SimpleNamespace
 from typing import Optional, List
 import unittest
+import tempfile
 from unittest.mock import AsyncMock, Mock, patch
 import uuid
 import shutil
@@ -41,6 +45,7 @@ import persona_store
 import proxy_kernel
 import persona_features
 import emby_keepalive
+import cf_signin
 from telethon.extensions import markdown as telethon_markdown
 from account_runtime import AIRequestScheduler
 from custom_workflow import (_has_extended_step, canonical_steps, canonical_trigger, group_matches, parse_steps,
@@ -91,7 +96,9 @@ def load_backend():
     tree = ast.parse(SOURCE.read_text(encoding='utf-8'), filename=str(SOURCE))
     safe_assignments = {'SESSION_TTL', 'CAPTCHA_TTL', 'AUTH_CACHE_MAX', 'CAPTCHA_CACHE_MAX',
                         'RL_WINDOW', 'RL_MAX', 'RL_BLOCK', 'CAPTCHA_AFTER', '_CAPTCHA_FONT', 'MAX_TEST_IMAGE',
-                        '_AUTO_COLS', 'RETRY_BASE', 'GLOBAL_SETTING_KEYS', 'SETTING_KEYS', 'DEFAULTS', '_TZ_FALLBACK', '_failure_context',
+                        'CF_RETRY_GAP', 'CF_MAX_TRIES', 'CF_PREPARE_TIMEOUT', 'CF_RUN_TIMEOUT',
+                        'CF_HARD_TIMEOUT', 'CF_QUEUE_WAIT', 'CF_QUEUE', 'CF_SHOT_RE',
+                        '_AUTO_COLS', 'RETRY_BASE', 'GLOBAL_SETTING_KEYS', 'SETTING_KEYS', 'DEFAULTS', '_TZ_FALLBACK', '_failure_context', '_LOG_GROUPS',
                          'DEFAULT_SIGNIN_IMAGE_PROMPT', 'DEFAULT_AI_FLOCK_PROMPT', 'DEFAULT_REGISTRATION_AI_FLOCK_PROMPT',
                          '_FLOCK_SKILL_DEFAULTS', 'AI_FLOCK_CONTEXT_MESSAGES', 'AI_FLOCK_MESSAGE_CHARS',
                          'AI_FLOCK_CONTEXT_CHARS', 'AI_FLOCK_SKILL_CHARS', 'AI_FLOCK_MAX_TOKENS',
@@ -118,7 +125,7 @@ def load_backend():
                         'EMOJI_SEQ_WORDS', '_EMOJI_CHAR_RE', '_EMOJI_SPLIT_RE', 'SESSION_PROBE_GRACE',
                         'FLOOD_GATE_MAX_WAIT', '_flood_gate', '_flood_gate_lock',
                         'NOTIFY_DIGEST_ITEMS', '_notify_digest_lock',
-                        'PROXY_TYPES', 'PROXY_MAX_NODES'}
+                        'PROXY_TYPES', 'PROXY_MAX_NODES', 'DEPS_TABLE', '_SESSION_DEAD_ERRORS', '_SESSION_DUP_ERRORS'}
     selected = []
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -128,7 +135,7 @@ def load_backend():
             selected.append(node)
     names = {name: globals()[name] for name in ('quote', 'ast', 'asyncio', 'base64', 'OrderedDict', 'datetime',
              'timezone', 'timedelta', 'hashlib', 'hmac', 'ipaddress', 'json', 'math', 'random', 're',
-               'secrets', 'socket', 'sqlite3', 'struct', 'time', 'zlib', 'difflib', 'threading', 'gzip', 'itertools', 'ContextVar', 'uuid', 'shutil', 'telethon_markdown', 'persona_store', 'proxy_kernel', 'persona_features', 'emby_keepalive')}
+               'secrets', 'socket', 'sqlite3', 'struct', 'time', 'zlib', 'difflib', 'threading', 'gzip', 'itertools', 'ContextVar', 'importlib', 'tl_functions', 'tl_types', 'uuid', 'shutil', 'telethon_markdown', 'persona_store', 'proxy_kernel', 'persona_features', 'emby_keepalive', 'cf_signin')}
     names.update(__file__=str(SOURCE), BaseModel=Model, Optional=Optional, List=List, Field=lambda default=None, **kw: default, Request=SimpleNamespace,
                   HTTPException=HTTPException, JSONResponse=Response, Response=Response, os=os, io=io,
                   log=Mock(), errors=SimpleNamespace(FloodWaitError=FloodWait, RPCError=RPCError,
@@ -359,7 +366,9 @@ class BackendBase(unittest.IsolatedAsyncioTestCase):
 
     async def test_health_temporary_failure_not_session_revoked(self):
         self.b['SESSION_PROBE_GRACE'] = 0
-        self.b['client'].get_me.side_effect = TimeoutError()
+        async def probe(client):
+            return 'transient', 'TimeoutError', {'error': 'TimeoutError', 'message': 'slow'}
+        self.b['_session_probe'] = probe
         await self.b['_health_check_once']()
         self.assertEqual(self.b['tg_state']['phase'], 'ready')
         self.assertIsNotNone(self.b['tg_state']['health_error'])
@@ -368,12 +377,15 @@ class BackendBase(unittest.IsolatedAsyncioTestCase):
     async def test_health_rpc_error_not_cached_as_revoked(self):
         self.b['SESSION_PROBE_GRACE'] = 0
         # 回归 Telethon is_user_authorized 把任意 RPCError 缓存成 False 的误判。
-        self.b['client'].get_me.side_effect = RPCError('gateway')
+        async def probe(client):
+            return 'transient', 'RPCError', {'error': 'RPCError', 'message': 'gateway'}
+        self.b['_session_probe'] = probe
         await self.b['_health_check_once']()
         self.assertEqual(self.b['tg_state']['phase'], 'ready')
         self.assertEqual(self.b['send_notify'].call_count, 0)
-        self.b['client'].get_me.side_effect = None
-        self.b['client'].get_me.return_value = SimpleNamespace(id=1, first_name='测试')
+        async def recover(client):
+            return 'ok', SimpleNamespace(id=1), {'user_id': 1}
+        self.b['_session_probe'] = recover
         await self.b['_health_check_once']()
         self.assertEqual(self.b['tg_state']['phase'], 'ready')
         self.assertEqual(self.b['session_fail_streak'], 0)
@@ -381,17 +393,21 @@ class BackendBase(unittest.IsolatedAsyncioTestCase):
     async def test_health_explicit_unauthorized_error_rechecks_and_recovers(self):
         self.b['SESSION_PROBE_GRACE'] = 0
         # 漏报优先级低于误报：要连续 3 次确认失效才推送，前两次只记复核中。
-        self.b['client'].get_me.return_value = None
+        async def dead(client):
+            return 'dead', 'AuthKeyUnregisteredError', {'error': 'AuthKeyUnregisteredError'}
+        self.b['_session_probe'] = dead
         with patch.object(asyncio, 'sleep', new=AsyncMock()):
             for strike in (1, 2):
                 await self.b['_health_check_once']()
                 self.assertEqual(self.b['tg_state']['phase'], 'ready')
-                self.assertIn('（%d/3）' % strike, self.b['tg_state']['health_error'])
+                self.assertIn('（%d/3，' % strike, self.b['tg_state']['health_error'])
             self.assertEqual(self.b['send_notify'].call_count, 0)
             await self.b['_health_check_once']()
         self.assertEqual(self.b['tg_state']['phase'], 'error')
         self.assertEqual(self.b['send_notify'].call_count, 1)
-        self.b['client'].get_me.return_value = SimpleNamespace(id=1, first_name='测试')
+        async def alive(client):
+            return 'ok', SimpleNamespace(id=1), {'user_id': 1}
+        self.b['_session_probe'] = alive
         with patch.object(asyncio, 'sleep', new=AsyncMock()):
             await self.b['_health_check_once']()
         self.assertEqual(self.b['tg_state']['phase'], 'ready')
@@ -400,19 +416,25 @@ class BackendBase(unittest.IsolatedAsyncioTestCase):
 
     async def test_health_known_revoked_exception_vs_rpc_failure(self):
         self.b['SESSION_PROBE_GRACE'] = 0
-        self.b['client'].get_me.side_effect = Unauthorized()
+        async def dead(client):
+            return 'dead', 'AuthKeyUnregisteredError', {'error': 'AuthKeyUnregisteredError'}
+        self.b['_session_probe'] = dead
         with patch.object(asyncio, 'sleep', new=AsyncMock()):
             for _ in range(3):
                 await self.b['_health_check_once']()
         self.assertEqual(self.b['tg_state']['phase'], 'error')
-        self.b['client'].get_me.side_effect = RuntimeError('network')
+        async def broken(client):
+            return 'transient', 'RuntimeError', {'error': 'RuntimeError', 'message': 'network'}
+        self.b['_session_probe'] = broken
         with patch.object(asyncio, 'sleep', new=AsyncMock()):
             await self.b['_health_check_once']()
         self.assertEqual(self.b['send_notify'].call_count, 1)
 
     async def test_health_alert_is_deduped_within_six_hours(self):
         self.b['SESSION_PROBE_GRACE'] = 0
-        self.b['client'].get_me.side_effect = Unauthorized()
+        async def dead(client):
+            return 'dead', 'AuthKeyUnregisteredError', {'error': 'AuthKeyUnregisteredError'}
+        self.b['_session_probe'] = dead
         with patch.object(asyncio, 'sleep', new=AsyncMock()):
             for _ in range(3):
                 await self.b['_health_check_once']()
@@ -428,11 +450,11 @@ class BackendBase(unittest.IsolatedAsyncioTestCase):
 
     async def test_health_does_not_overwrite_logout_during_check(self):
         self.b['SESSION_PROBE_GRACE'] = 0
-        async def logout_during_check():
+        async def probe(client):
             self.b['client'] = None
             self.b['tg_state']['phase'] = 'idle'
-            return None
-        self.b['client'].get_me.side_effect = logout_during_check
+            return 'dead', 'AuthKeyUnregisteredError', {'error': 'AuthKeyUnregisteredError'}
+        self.b['_session_probe'] = probe
         with patch.object(asyncio, 'sleep', new=AsyncMock()):
             await self.b['_health_check_once']()
         self.assertEqual(self.b['tg_state']['phase'], 'idle')
@@ -1050,3 +1072,161 @@ class BackendBase(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+class DepsBackendTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.b = load_backend()
+
+    async def test_deps_missing_only_lists_absent_modules(self):
+        self.b['dep_available'] = lambda module: module != 'qrcode'
+        rows = self.b['deps_missing']()
+        self.assertEqual([row['module'] for row in rows], ['qrcode'])
+        self.assertEqual(rows[0]['package'], 'qrcode[pil]>=7.4')
+        self.assertEqual(rows[0]['label'], '扫码登录二维码')
+        self.b['dep_available'] = lambda module: False
+        rows = self.b['deps_missing'](['qrcode', 'PIL', 'qrcode'])
+        self.assertEqual([row['module'] for row in rows], ['qrcode', 'PIL'])
+        self.assertEqual(rows[0]['package'], rows[1]['package'])
+        self.assertEqual(self.b['deps_missing'](['unknown-module']), [])
+        self.b['dep_available'] = lambda module: True
+        self.assertEqual(self.b['deps_missing'](), [])
+
+    async def test_deps_install_state_tracks_detached_job(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            paths = {'log': base / 'install.log', 'exit': base / 'install.exit',
+                     'job': base / 'install.json'}
+            self.b['deps_paths'] = lambda: paths
+            self.assertEqual(self.b['deps_install_state']()['state'], 'idle')
+            paths['job'].write_text(json.dumps({'pid': 999999999, 'started': int(time.time()),
+                                                'specs': ['qrcode[pil]>=7.4']}), encoding='utf-8')
+            state = self.b['deps_install_state']()
+            self.assertEqual(state['state'], 'failed')
+            self.assertEqual(state['specs'], ['qrcode[pil]>=7.4'])
+            paths['exit'].write_text('0\n', encoding='utf-8')
+            state = self.b['deps_install_state']()
+            self.assertEqual(state['state'], 'done')
+            self.assertEqual(state['exit_code'], 0)
+            paths['exit'].write_text('2\n', encoding='utf-8')
+            paths['log'].write_text('boom', encoding='utf-8')
+            state = self.b['deps_install_state']()
+            self.assertEqual(state['state'], 'failed')
+            self.assertEqual(state['exit_code'], 2)
+            self.assertEqual(state['log_tail'], 'boom')
+
+    async def test_deps_table_matches_requirements(self):
+        req = (SOURCE.parent / 'requirements.txt').read_text(encoding='utf-8')
+        for module, spec, label in self.b['DEPS_TABLE']:
+            self.assertTrue(label, module)
+            self.assertIn(spec, req, spec)
+
+    async def test_qr_without_dependency_points_to_self_install(self):
+        self.b['qrcode'] = None
+        with self.assertRaises(HTTPException) as ctx:
+            self.b['qr_png_data_url']('tg://login?token=abc')
+        self.assertIn('安装依赖', str(ctx.exception.detail))
+        self.assertNotIn('Traceback', str(ctx.exception.detail))
+
+class _ProbeError(Exception):
+    pass
+
+
+def _error_named(name):
+    return type(name, (_ProbeError,), {})
+
+
+class FakeProbeClient:
+    def __init__(self, error=None, users=None, connected=True):
+        self.error = error
+        self.users = users
+        self._connected = connected
+        self.calls = 0
+
+    def is_connected(self):
+        return self._connected
+
+    async def connect(self):
+        self._connected = True
+
+    async def disconnect(self):
+        self._connected = False
+
+    async def __call__(self, request):
+        self.calls += 1
+        if self.error is not None:
+            raise self.error
+        return SimpleNamespace(users=self.users or [])
+
+
+class SessionProbeTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.b = load_backend()
+
+    async def test_probe_reports_real_unauthorized_reason(self):
+        for name in ('AuthKeyUnregisteredError', 'SessionRevokedError',
+                     'UserDeactivatedError', 'UserDeactivatedBanError'):
+            status, detail, info = await self.b['_session_probe'](
+                FakeProbeClient(error=_error_named(name)('x')))
+            self.assertEqual(status, 'dead', name)
+            self.assertEqual(detail, name)
+            self.assertEqual(info['error'], name)
+            self.assertIsInstance(info['elapsed'], float)
+
+    async def test_probe_marks_duplicated_session_separately(self):
+        status, detail, info = await self.b['_session_probe'](
+            FakeProbeClient(error=_error_named('AuthKeyDuplicatedError')('dup')))
+        self.assertEqual(status, 'duplicated')
+        self.assertEqual(detail, 'AuthKeyDuplicatedError')
+        self.assertEqual(info['message'], 'dup')
+
+    async def test_probe_transient_and_ambiguous_never_look_dead(self):
+        status, _, info = await self.b['_session_probe'](FakeProbeClient(error=TimeoutError('slow')))
+        self.assertEqual(status, 'transient')
+        self.assertEqual(info['error'], 'TimeoutError')
+        status, detail, _ = await self.b['_session_probe'](FakeProbeClient(users=[]))
+        self.assertEqual(status, 'ambiguous')
+        self.assertIn('没有用户信息', detail)
+
+    async def test_probe_ok_returns_user(self):
+        status, user, info = await self.b['_session_probe'](
+            FakeProbeClient(users=[SimpleNamespace(id=42, deleted=False)]))
+        self.assertEqual(status, 'ok')
+        self.assertEqual(user.id, 42)
+        self.assertEqual(info['user_id'], 42)
+        status, detail, _ = await self.b['_session_probe'](
+            FakeProbeClient(users=[SimpleNamespace(id=42, deleted=True)]))
+        self.assertEqual(status, 'dead')
+        self.assertIn('注销', detail)
+
+    async def test_alert_text_explains_duplicated_and_dead(self):
+        runtime = SimpleNamespace(id='default', label='大号')
+        title, body = self.b['_session_alert_text'](
+            runtime, 'duplicated', 'AuthKeyDuplicatedError',
+            {'message': 'The authorization key is duplicated'})
+        self.assertEqual(title, '⚠️ TG 会话失效')
+        self.assertIn('另一处登录', body)
+        self.assertIn('停掉另一台', body)
+        self.assertIn('The authorization key is duplicated', body)
+        _, body = self.b['_session_alert_text'](runtime, 'dead', 'AuthKeyUnregisteredError', {})
+        self.assertIn('重新登录', body)
+        self.assertIn('AuthKeyUnregisteredError', body)
+        self.assertNotIn('get_me=None', body)
+
+    async def test_probe_note_records_and_throttles_log(self):
+        hits = []
+        self.b['add_hit'] = lambda *a, **kw: hits.append((a, kw))
+        runtime = SimpleNamespace(id='default', label='大号')
+        record = self.b['_session_probe_note'](runtime, 'duplicated', 'AuthKeyDuplicatedError',
+                                               {'error': 'AuthKeyDuplicatedError', 'message': 'dup',
+                                                'elapsed': 1.2, 'connected': True})
+        self.assertEqual(record['status'], 'duplicated')
+        self.assertEqual(len(hits), 1)
+        _, kwargs = hits[0]
+        self.assertEqual(kwargs['content'], '会话自检 · 会话被别处接管')
+        self.assertIn('AuthKeyDuplicatedError', kwargs['reply'])
+        self.assertEqual(kwargs['detail']['kind'], 'session_probe')
+        self.b['_session_probe_note'](runtime, 'transient', 'TimeoutError', {'error': 'TimeoutError'})
+        self.assertEqual(len(hits), 1, '5 分钟内不重复写日志')
+        self.b['_session_probe_note'](runtime, 'ok', 'user', {})
+        self.assertEqual(len(hits), 1, '正常不写日志')
+        self.assertEqual(runtime.session_probe['status'], 'ok')

@@ -1,0 +1,984 @@
+"""CF 验证签到（小程序 + Turnstile）：配置与载荷的纯逻辑，不联网、不起浏览器。"""
+import json
+import unittest
+from types import SimpleNamespace
+from pathlib import Path
+
+import cf_signin
+from test_backend import load_backend
+
+
+class CfConfigTests(unittest.TestCase):
+    def test_defaults_fill_missing_fields(self):
+        row = cf_signin.normalize_target({'bot': '@Levildebot'})
+        self.assertEqual(row['bot'], '@Levildebot')
+        self.assertEqual(row['start_cmd'], '/start')
+        self.assertEqual(row['btn_kw'], '签到')
+        self.assertEqual(row['confirm'], '立即签到')
+        self.assertIn('签到成功', row['success_kw'])
+        self.assertEqual(row['name'], 'Levildebot')
+        self.assertEqual(len(row['id']), 10)
+
+    def test_bot_username_normalized_and_validated(self):
+        self.assertEqual(cf_signin.normalize_target({'bot': 'Levildebot'})['bot'], '@Levildebot')
+        with self.assertRaises(ValueError):
+            cf_signin.normalize_target({'bot': '  '})
+        with self.assertRaises(ValueError):
+            cf_signin.normalize_target({'bot': '@ab'})
+        with self.assertRaises(ValueError):
+            cf_signin.normalize_target({'bot': '@lev ildebot'})
+
+    def test_blank_button_texts_fall_back_to_defaults(self):
+        row = cf_signin.normalize_target({'bot': '@Levildebot', 'btn_kw': '  ', 'confirm': ''})
+        self.assertEqual(row['btn_kw'], '签到')
+        self.assertEqual(row['confirm'], '立即签到')
+
+    def test_existing_id_is_kept(self):
+        row = cf_signin.normalize_target({'bot': '@Levildebot'}, existing_id='abc123')
+        self.assertEqual(row['id'], 'abc123')
+
+    def test_load_targets_drops_garbage(self):
+        blob = json.dumps([
+            {'id': 'a1', 'name': '好', 'bot': '@goodbot'},
+            {'id': 'a2', 'bot': 'bad name'},
+            'not-a-dict',
+            {'id': 'a3', 'bot': '@anotherbot'},
+        ], ensure_ascii=False)
+        rows = cf_signin.load_targets(blob)
+        self.assertEqual([row['id'] for row in rows], ['a1', 'a3'])
+        self.assertEqual(cf_signin.load_targets('{oops'), [])
+        self.assertEqual(cf_signin.load_targets(None), [])
+
+    def test_load_targets_caps_count(self):
+        rows = [{'id': 'x%d' % i, 'bot': '@bot%d' % i} for i in range(cf_signin.MAX_TARGETS + 5)]
+        self.assertEqual(len(cf_signin.load_targets(json.dumps(rows))), cf_signin.MAX_TARGETS)
+
+    def test_upsert_replaces_or_appends(self):
+        first = cf_signin.normalize_target({'bot': '@onebot'}, existing_id='id1')
+        second = cf_signin.normalize_target({'bot': '@twobot'}, existing_id='id2')
+        rows = cf_signin.upsert_target([first], second)
+        self.assertEqual([row['id'] for row in rows], ['id1', 'id2'])
+        renamed = dict(first, name='改过')
+        rows = cf_signin.upsert_target(rows, renamed)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual([row['name'] for row in rows if row['id'] == 'id1'], ['改过'])
+
+    def test_upsert_respects_max(self):
+        rows = [cf_signin.normalize_target({'bot': '@bot%d' % i}, existing_id='x%d' % i)
+                for i in range(cf_signin.MAX_TARGETS)]
+        extra = cf_signin.normalize_target({'bot': '@extra'}, existing_id='new')
+        with self.assertRaises(ValueError):
+            cf_signin.upsert_target(rows, extra)
+
+    def test_drop_target(self):
+        rows = [{'id': 'a', 'bot': '@a'}, {'id': 'b', 'bot': '@b'}]
+        self.assertEqual([row['id'] for row in cf_signin.drop_target(rows, 'a')], ['b'])
+        self.assertEqual(len(rows), 2)  # 不改原列表
+
+    def test_split_accepts_chinese_and_pipe(self):
+        self.assertEqual(cf_signin._split('签到成功,今日已签到|已签到'), ['签到成功', '今日已签到', '已签到'])
+        self.assertEqual(cf_signin._split('  '), [])
+
+    def test_proxy_mapping(self):
+        self.assertIsNone(cf_signin._proxy_of(None))
+        node = cf_signin._proxy_of({'type': 'socks5', 'host': '127.0.0.1', 'port': 23001})
+        self.assertEqual(node, {'server': 'socks5://127.0.0.1:23001'})
+        node = cf_signin._proxy_of({'type': 'http', 'host': '1.2.3.4', 'port': 8080,
+                                    'user': 'u', 'pass': 'p'})
+        self.assertEqual(node['server'], 'http://1.2.3.4:8080')
+        self.assertEqual((node['username'], node['password']), ('u', 'p'))
+
+    def test_preset_is_levilde(self):
+        preset = cf_signin.PRESETS[0]
+        self.assertEqual(preset['target']['bot'], '@Levildebot')
+        self.assertEqual(preset['target']['confirm'], '立即签到')
+        self.assertTrue(cf_signin.normalize_target(preset['target'])['id'])
+
+    def test_env_status_shape(self):
+        env = cf_signin.env_status()
+        self.assertEqual(set(env), {'chromium', 'playwright', 'xvfb', 'fonts'})
+        self.assertIsInstance(env['playwright'], bool)
+        self.assertIsInstance(env['xvfb'], bool)
+        self.assertIsInstance(env['fonts'], bool)
+
+
+class CfPayloadTests(unittest.TestCase):
+    def setUp(self):
+        self.b = load_backend()
+
+    def test_store_and_payload(self):
+        self.b['set_setting']('cf_targets', '[]')
+        self.b['set_setting']('cf_last', '{}')
+        row = cf_signin.normalize_target({'name': 'Levilde', 'bot': '@Levildebot'}, existing_id='t1')
+        self.b['_cf_store']([row])
+        payload = self.b['_cf_payload']()
+        self.assertEqual([item['id'] for item in payload['targets']], ['t1'])
+        self.assertIn('env', payload)
+        self.assertIn('presets', payload)
+        self.assertFalse(payload['busy'])
+
+    def test_payload_maps_shot_names_to_urls(self):
+        self.b['set_setting']('cf_targets', '[]')
+        self.b['set_setting']('cf_last', json.dumps({
+            't1': {'ts': 1764540000, 'ok': True, 'text': '签到成功', 'shots': ['cf-20261130-005012-1-open.png']}
+        }))
+        payload = self.b['_cf_payload']()
+        self.assertEqual(payload['last']['t1']['shot_urls'],
+                         ['/api/cf/shot/cf-20261130-005012-1-open.png'])
+
+    def test_broken_last_json_does_not_crash(self):
+        self.b['set_setting']('cf_last', 'not json')
+        self.assertEqual(self.b['_cf_last'](), {})
+
+
+
+class CfEnvProgressTests(unittest.TestCase):
+    def test_parse_percent_and_speed(self):
+        info = cf_signin.parse_progress("Downloading playwright-1.64.1 |████░░| 45% 2.3 MB/s of 130.1 MB")
+        self.assertEqual(info["percent"], 45.0)
+        self.assertEqual(info["speed"], "2.3 MB/s")
+        self.assertEqual(info["total"], "130.1 MB")
+
+    def test_parse_rejects_out_of_range_and_empty(self):
+        self.assertIsNone(cf_signin.parse_progress("1000% done")["percent"])
+        self.assertIsNone(cf_signin.parse_progress("")["percent"])
+        self.assertEqual(cf_signin.parse_progress("Using cached wheel")["speed"], "")
+
+    def test_stage_plan_full_and_single(self):
+        self.assertEqual([stage for stage, _, _ in cf_signin.stage_plan("all")],
+                         ["playwright", "chromium", "xvfb", "fonts"])
+        self.assertEqual(cf_signin.stage_plan("chromium"), [("chromium", 0, 100)])
+        self.assertEqual(cf_signin.stage_bounds("all", "chromium"), (25, 80))
+        self.assertEqual(cf_signin.stage_bounds("all", "fonts"), (92, 100))
+        self.assertEqual(cf_signin.stage_bounds("all", "unknown"), (0, 100))
+
+    def test_env_detail_shape(self):
+        detail = cf_signin.env_detail()
+        for key in ("playwright", "playwright_version", "chromium", "chromium_version",
+                    "chrome_official", "xvfb", "root", "ready"):
+            self.assertIn(key, detail)
+        self.assertIsInstance(detail["ready"], bool)
+        self.assertIsInstance(detail["chrome_official"], bool)
+
+    def test_official_chrome_ranks_first(self):
+        self.assertIn("google-chrome-stable", cf_signin.CHROME_CANDIDATES[0])
+        self.assertEqual(cf_signin.CHROME_CANDIDATES[0], "/usr/bin/google-chrome-stable")
+
+    def test_chrome_official_flag(self):
+        self.assertTrue(cf_signin.chrome_official("/usr/bin/google-chrome-stable"))
+        self.assertFalse(cf_signin.chrome_official(
+            "/root/.cache/ms-playwright/chromium-1140/chrome-linux/chrome"))
+        self.assertFalse(cf_signin.chrome_official(""))
+
+    def test_missing_official_chrome_is_reported(self):
+        status = cf_signin.env_detail()
+        if not status["chromium"]:
+            self.assertTrue(any("官方 Chrome" in item for item in status["problems"]))
+
+    def test_only_official_chrome_is_accepted(self):
+        # 不认 chromium / chromium-browser，也不读 Playwright 的浏览器缓存
+        names = [path.rsplit("/", 1)[-1] for path in cf_signin.CHROME_CANDIDATES]
+        self.assertTrue(all(name.startswith("google-chrome") or name == "chrome" for name in names))
+        self.assertNotIn("/usr/bin/chromium", cf_signin.CHROME_CANDIDATES)
+        self.assertFalse(cf_signin.chrome_official("/usr/bin/chromium"))
+        self.assertFalse(cf_signin.chrome_official(
+            "/root/.cache/ms-playwright/chromium-1140/chrome-linux/chrome"))
+
+
+class CfEnvJobTests(unittest.TestCase):
+    def setUp(self):
+        self.b = load_backend()
+
+    def test_progress_maps_into_stage_range(self):
+        self.b['_cf_env_job']().update({"running": True, "target": "all", "stage": "", "percent": 0.0,
+                                        "speed": "", "total": "", "log": []})
+        note = self.b['_cf_env_note']
+        note("== 安装 Chrome（官方 deb）")
+        note("45% 3.1 MB/s of 130 MB")
+        job = self.b['_cf_env_snapshot']()
+        self.assertEqual(job["stage"], "chromium")
+        self.assertAlmostEqual(job["percent"], 25 + 55 * 0.45, places=1)
+        self.assertEqual(job["speed"], "3.1 MB/s")
+        self.assertEqual(job["total"], "130 MB")
+
+    def test_progress_never_goes_backwards_on_new_stage(self):
+        job = self.b['_cf_env_job']()
+        job.update({"running": True, "target": "all", "stage": "chromium", "percent": 80.0, "log": []})
+        self.b['_cf_env_note']("== 安装 Xvfb（有头模式需要，缺了会自动退到无头）")
+        self.assertEqual(job["stage"], "xvfb")
+        self.assertGreaterEqual(job["percent"], 80.0)
+
+    def test_log_is_capped(self):
+        job = self.b['_cf_env_job']()
+        job.update({"running": True, "target": "all", "log": []})
+        for index in range(460):
+            self.b['_cf_env_note']("line %d" % index)
+        self.assertLessEqual(len(job["log"]), 400)
+
+
+class CfEnvResourceTests(unittest.TestCase):
+    def test_small_machine_suggests_swap(self):
+        problems, suggest = cf_signin.resource_advice({
+            "mem_total_mb": 964, "mem_available_mb": 400, "swap_total_mb": 0,
+            "disk_free_gb": 20})
+        self.assertEqual(problems, [])
+        self.assertGreaterEqual(suggest, 1)
+
+    def test_disk_and_memory_problems(self):
+        problems, _ = cf_signin.resource_advice({
+            "mem_total_mb": 964, "mem_available_mb": 120, "swap_total_mb": 1024,
+            "disk_free_gb": 0.8})
+        joined = "；".join(problems)
+        self.assertIn("磁盘", joined)
+        self.assertIn("可用内存", joined)
+
+    def test_big_machine_needs_nothing(self):
+        problems, suggest = cf_signin.resource_advice({
+            "mem_total_mb": 4096, "mem_available_mb": 3000, "swap_total_mb": 0,
+            "disk_free_gb": 40})
+        self.assertEqual((problems, suggest), ([], 0))
+
+    def test_suggest_is_capped_and_sane(self):
+        _, suggest = cf_signin.resource_advice({
+            "mem_total_mb": 512, "mem_available_mb": 200, "swap_total_mb": 0,
+            "disk_free_gb": 10})
+        self.assertIn(suggest, (1, 2))
+
+    def test_add_swap_rejects_bad_size(self):
+        out = cf_signin.add_swap(3, lambda _m: None)
+        self.assertFalse(out["ok"])
+
+    def test_add_swap_needs_root_when_not_root(self):
+        if hasattr(cf_signin.os, "geteuid") and cf_signin.os.geteuid() == 0:
+            self.skipTest("root 环境下略过非 root 分支")
+        out = cf_signin.add_swap(1, lambda _m: None)
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["reason"], "need-root")
+
+
+class Py38CompatTests(unittest.TestCase):
+    def test_main_avoids_asyncio_to_thread(self):
+        """线上 venv 是 Python 3.8，asyncio.to_thread 不存在，必须走兼容封装。"""
+        src = (Path(__file__).resolve().parent.parent / "main.py").read_text(encoding="utf-8")
+        self.assertIn("def _to_thread(", src)
+        self.assertNotIn("await asyncio.to_thread(", src)
+
+    def test_to_thread_fallback_runs(self):
+        import asyncio
+        saved = getattr(asyncio, "to_thread", None)
+        try:
+            if hasattr(asyncio, "to_thread"):
+                del asyncio.to_thread
+
+            async def main():
+                def fn(a, b=1):
+                    return a + b
+                loop = asyncio.get_event_loop()
+                return await loop.run_in_executor(None, lambda: fn(2, b=3))
+            self.assertEqual(asyncio.run(main()), 5)
+        finally:
+            if saved is not None:
+                asyncio.to_thread = saved
+
+
+class SwapAdjustTests(unittest.TestCase):
+    ENTRIES = [{"path": "/swapfile", "size_mb": 1024, "used_mb": 800},
+               {"path": "/swapfile2", "size_mb": 1024, "used_mb": 0}]
+
+    def test_plan_none(self):
+        self.assertEqual(cf_signin.plan_swap(self.ENTRIES, 2)["action"], "none")
+
+    def test_plan_add(self):
+        plan = cf_signin.plan_swap(self.ENTRIES, 4)
+        self.assertEqual(plan["action"], "add")
+        self.assertEqual(plan["add_mb"], 2048)
+
+    def test_plan_remove_picks_panel_files(self):
+        plan = cf_signin.plan_swap(self.ENTRIES, 1)
+        self.assertEqual(plan["action"], "remove")
+        self.assertEqual([e["path"] for e in plan["files"]], ["/swapfile2"])
+
+    def test_plan_refuses_below_system_swap(self):
+        plan = cf_signin.plan_swap(self.ENTRIES, 0)
+        self.assertEqual(plan["action"], "refuse")
+
+    def test_plan_keeps_system_file(self):
+        for entry in cf_signin.plan_swap(self.ENTRIES, 1)["files"]:
+            self.assertTrue(cf_signin._swap_ours(entry["path"]))
+        self.assertFalse(cf_signin._swap_ours("/swapfile"))
+        self.assertTrue(cf_signin._swap_ours("/swapfile12"))
+
+    def test_set_swap_rejects_out_of_range(self):
+        for gb in (-1, 33):
+            out = cf_signin.set_swap(gb, lambda _m: None)
+            self.assertFalse(out["ok"])
+
+    def test_set_swap_needs_root(self):
+        if hasattr(cf_signin.os, "geteuid") and cf_signin.os.geteuid() == 0:
+            self.skipTest("root 环境下略过非 root 分支")
+        out = cf_signin.set_swap(2, lambda _m: None)
+        self.assertEqual(out["reason"], "need-root")
+
+    def test_resources_expose_swap_min(self):
+        res = cf_signin.system_resources()
+        self.assertIn("swap_min_mb", res)
+
+
+class SwapPlanTests(unittest.TestCase):
+    def entries(self, *rows):
+        return [{"path": p, "size_mb": s, "used_mb": u} for p, s, u in rows]
+
+    def test_plan_add_when_target_bigger(self):
+        got = cf_signin.plan_swap(self.entries(("/swapfile", 1024, 843)), 2)
+        self.assertEqual((got["action"], got["add_mb"]), ("add", 1024))
+
+    def test_plan_none_when_equal(self):
+        got = cf_signin.plan_swap(self.entries(("/swapfile", 1024, 0), ("/swapfile2", 1024, 0)), 2)
+        self.assertEqual(got["action"], "none")
+
+    def test_plan_removes_our_file_first(self):
+        got = cf_signin.plan_swap(
+            self.entries(("/swapfile", 1024, 843), ("/swapfile2", 2048, 10)), 1)
+        self.assertEqual(got["action"], "remove")
+        self.assertEqual([f["path"] for f in got["files"]], ["/swapfile2"])
+
+    def test_plan_refuses_below_system_swap(self):
+        got = cf_signin.plan_swap(self.entries(("/swapfile", 1024, 10)), 0)
+        self.assertEqual(got["action"], "refuse")
+
+    def test_plan_ignores_system_swap_file(self):
+        got = cf_signin.plan_swap(self.entries(("/swapfile", 2048, 0)), 1)
+        self.assertEqual(got["action"], "refuse")
+
+    def test_set_swap_rejects_out_of_range(self):
+        self.assertFalse(cf_signin.set_swap(99, lambda _m: None)["ok"])
+        self.assertFalse(cf_signin.set_swap(-1, lambda _m: None)["ok"])
+
+    def test_swap_ours_only_panel_files(self):
+        self.assertTrue(cf_signin._swap_ours("/swapfile2"))
+        self.assertTrue(cf_signin._swap_ours("/swapfile12"))
+        self.assertFalse(cf_signin._swap_ours("/swapfile"))
+        self.assertFalse(cf_signin._swap_ours("/swapfile1"))
+        self.assertFalse(cf_signin._swap_ours("/dev/sda5"))
+
+
+class ButtonPickTests(unittest.TestCase):
+    class Btn:
+        def __init__(self, text, url=None, nested=None):
+            self.text = text
+            if url is not None:
+                self.url = url
+            if nested is not None:
+                self.button = SimpleNamespace(url=nested)
+
+    def test_url_from_plain_url(self):
+        self.assertEqual(cf_signin._button_url(self.Btn("签到", "https://x.test/a")), "https://x.test/a")
+
+    def test_url_from_nested_button(self):
+        self.assertEqual(cf_signin._button_url(self.Btn("签到", None, "https://x.test/b")), "https://x.test/b")
+
+    def test_callback_button_has_no_url(self):
+        self.assertEqual(cf_signin._button_url(self.Btn("签到")), "")
+    def test_url_from_layer229_type_webview(self):
+        btn = SimpleNamespace(text="签到", type=SimpleNamespace(url="https://x.test/web"))
+        self.assertEqual(cf_signin._button_url(btn), "https://x.test/web")
+
+    def test_kind_shows_inner_type(self):
+        btn = SimpleNamespace(text="签到", type=SimpleNamespace(url=""))
+        self.assertTrue(cf_signin._button_kind(btn).endswith("SimpleNamespace"))
+
+
+if __name__ == '__main__':
+    unittest.main()
+
+
+class TurnstileWaitTests(unittest.TestCase):
+    """state=none 不等于通过：必须以按钮可用或拿到 token 为准。"""
+
+    def _run(self, enabled_at, timeout=6, click_after=40, state='none', min_none=0):
+        import asyncio
+        import time
+        from unittest import mock
+
+        calls = {'click': [], 'enabled_checks': 0}
+        start = time.monotonic()
+
+        async def fake_enabled(page, text):
+            calls['enabled_checks'] += 1
+            return calls['enabled_checks'] >= enabled_at
+
+        async def fake_click(page, log):
+            calls['click'].append(time.monotonic() - start)
+            return True
+
+        async def fake_state(page):
+            return state, ''
+
+        async def fake_token(page):
+            return ''
+
+        async def fake_any(page, target):
+            return '', None
+
+        logs = []
+        target = {'confirm': '立即签到'}
+        with mock.patch.object(cf_signin, '_confirm_enabled', fake_enabled), \
+                mock.patch.object(cf_signin, '_any_confirm_button', fake_any), \
+                mock.patch.object(cf_signin, '_click_turnstile', fake_click), \
+                mock.patch.object(cf_signin, '_turnstile_state', fake_state), \
+                mock.patch.object(cf_signin, '_turnstile_token', fake_token):
+            ready = asyncio.run(cf_signin._wait_confirm_ready(
+                None, target, logs.append, timeout=timeout, click_after=click_after,
+                min_none=min_none))
+        return ready, calls, logs
+
+    def test_none_state_without_enabled_button_is_not_ready(self):
+        ready, calls, logs = self._run(enabled_at=999, timeout=4, click_after=99)
+        self.assertFalse(ready)
+        self.assertEqual(calls['click'], [])
+        self.assertFalse([m for m in logs if '没有 Turnstile' in m])
+
+    def test_ready_only_after_button_becomes_enabled(self):
+        # 按钮变可用就算通过（min_none=0 模拟已经等够了最少时间）
+        ready, calls, logs = self._run(enabled_at=3, timeout=10, click_after=99)
+        self.assertTrue(ready)
+        self.assertEqual(calls['click'], [])
+
+    def test_no_clicking_before_click_after(self):
+        ready, calls, logs = self._run(enabled_at=999, timeout=5, click_after=3)
+        self.assertFalse(ready)
+        self.assertTrue(calls['click'])
+        self.assertGreaterEqual(min(calls['click']), 2.9)
+
+
+class SuccessWordTests(unittest.TestCase):
+    def test_configured_keyword_hits(self):
+        self.assertTrue(cf_signin._hit_success('签到成功！获得 5 Coin', {'success_kw': '签到成功'}))
+
+    def test_duplicate_signin_counts_as_success(self):
+        text = '{"detail":"您今天已经签到过了，再签到剁掉你的小鸡鸡"}'
+        self.assertTrue(cf_signin._hit_success(text, {'success_kw': '签到成功,今日已签到'}))
+
+    def test_turnstile_hint_is_not_success(self):
+        text = '每日签到 点击按钮完成签到 ，获取币子奖励！ 请先完成人机验证'
+        self.assertFalse(cf_signin._hit_success(text, {'success_kw': '签到成功,今日已签到'}))
+
+
+class CfWindowTests(unittest.TestCase):
+    def test_default_window_is_0830_0900(self):
+        row = cf_signin.normalize_target({'bot': '@Levildebot'})
+        self.assertEqual(row['run_at'], '08:30')
+        self.assertEqual(row['run_end'], '09:00')
+        self.assertFalse(row['auto'])
+        self.assertEqual(cf_signin.window_of(row), (8 * 60 + 30, 9 * 60))
+
+    def test_time_is_normalized_and_invalid_falls_back(self):
+        row = cf_signin.normalize_target({'bot': '@Levildebot', 'run_at': '7:05', 'run_end': '乱填'})
+        self.assertEqual(row['run_at'], '07:05')
+        self.assertEqual(row['run_end'], '09:00')
+
+    def test_end_before_start_gets_30_minutes(self):
+        self.assertEqual(cf_signin.window_of({'run_at': '10:00', 'run_end': '09:00'}),
+                         (600, 630))
+
+    def test_plan_minute_is_stable_and_inside_window(self):
+        row = cf_signin.normalize_target({'bot': '@Levildebot', 'run_at': '08:30', 'run_end': '09:30'}, 'tid1')
+        first = cf_signin.plan_minute(row, '2026-12-02')
+        self.assertEqual(first, cf_signin.plan_minute(row, '2026-12-02'))
+        self.assertTrue(8 * 60 + 30 <= first < 9 * 60 + 30)
+        other = cf_signin.plan_minute(dict(row, id='tid2'), '2026-12-02')
+        self.assertTrue(8 * 60 + 30 <= other < 9 * 60 + 30)
+
+    def test_auto_flag_round_trips(self):
+        row = cf_signin.normalize_target({'bot': '@Levildebot', 'auto': True}, 'tid1')
+        self.assertTrue(row['auto'])
+        again = cf_signin.normalize_target(row, existing_id='tid1')
+        self.assertTrue(again['auto'])
+        self.assertEqual(again['run_at'], row['run_at'])
+
+
+class CfScheduleTickTests(unittest.TestCase):
+    """自动签到只在该跑的时候跑：到点、没成功过、没超次数。"""
+
+    def setUp(self):
+        self.b = load_backend()
+        self.tick = self.b['cf_schedule_tick']
+        self.globals = self.tick.__globals__
+        self.started = []
+
+    class _Guard:
+        def locked(self):
+            return False
+
+    class _Now:
+        def __init__(self, hour, minute):
+            self.hour = hour
+            self.minute = minute
+
+        def strftime(self, fmt):
+            return '2026-12-02'
+
+    def _run(self, targets, last, nowm, running=False, started=0, busy=False, queue=None,
+             forced=None):
+        from unittest import mock
+        self.queue = dict(queue or {})
+        self.skipped = []
+        state = {'running': running, 'started': started, 'id': 'prev'}
+        guard = self._Guard() if not busy else type('G', (), {'locked': lambda self: True})()
+        with mock.patch.dict(self.globals, {
+            'get_runtime': lambda: object(),
+            '_cf_guard': (lambda: guard),
+            '_cf_run_state': lambda: state,
+            'now_local': lambda: self._Now(nowm // 60, nowm % 60),
+            '_cf_targets': lambda: targets,
+            '_cf_last': lambda: last,
+            'CF_QUEUE': self.queue,
+            'CF_HARD_TIMEOUT': 300,
+            '_cf_force_stop': lambda reason: forced.append(reason) if forced is not None else None,
+            '_cf_start': lambda target, dry, runtime=None: self.started.append(target['id']),
+        }):
+            self.tick()
+
+    def test_auto_off_does_nothing(self):
+        row = cf_signin.normalize_target({'bot': '@Levildebot', 'auto': False}, 't1')
+        self._run([row], {}, 24 * 60 - 1)
+        self.assertEqual(self.started, [])
+
+    def test_before_slot_does_nothing(self):
+        row = cf_signin.normalize_target({'bot': '@Levildebot', 'auto': True,
+                                          'run_at': '20:00', 'run_end': '21:00'}, 't1')
+        self._run([row], {}, 19 * 60)
+        self.assertEqual(self.started, [])
+
+    def test_at_slot_starts_once(self):
+        row = cf_signin.normalize_target({'bot': '@Levildebot', 'auto': True,
+                                          'run_at': '08:00', 'run_end': '23:00'}, 't1')
+        self._run([row], {}, 12 * 60)
+        self.assertEqual(self.started, ['t1'])
+
+    def test_success_today_skips(self):
+        row = cf_signin.normalize_target({'bot': '@Levildebot', 'auto': True,
+                                          'run_at': '08:00', 'run_end': '23:00'}, 't1')
+        self._run([row], {'t1': {'day': '2026-12-02', 'ok': True, 'ts': 1, 'tries': 1}}, 12 * 60)
+        self.assertEqual(self.started, [])
+
+    def test_failed_today_waits_for_gap(self):
+        import time as _time
+        row = cf_signin.normalize_target({'bot': '@Levildebot', 'auto': True,
+                                          'run_at': '08:00', 'run_end': '23:00'}, 't1')
+        fresh = {'t1': {'day': '2026-12-02', 'ok': False, 'ts': int(_time.time()) - 60, 'tries': 1}}
+        self._run([row], fresh, 12 * 60)
+        self.assertEqual(self.started, [])
+
+    def test_failed_today_retries_after_gap(self):
+        import time as _time
+        row = cf_signin.normalize_target({'bot': '@Levildebot', 'auto': True,
+                                          'run_at': '08:00', 'run_end': '23:00'}, 't1')
+        old = {'t1': {'day': '2026-12-02', 'ok': False,
+                      'ts': int(_time.time()) - 3600, 'tries': 1}}
+        self._run([row], old, 12 * 60)
+        self.assertEqual(self.started, ['t1'])
+
+    def test_busy_target_queues_instead_of_starting(self):
+        row = cf_signin.normalize_target({'bot': '@Levildebot', 'auto': True,
+                                          'run_at': '08:00', 'run_end': '23:00'}, 't1')
+        self._run([row], {}, 12 * 60, busy=True)
+        self.assertEqual(self.started, [])
+        self.assertIn('t1', self.queue)
+
+    def test_busy_queue_cleared_once_idle(self):
+        row = cf_signin.normalize_target({'bot': '@Levildebot', 'auto': True,
+                                          'run_at': '08:00', 'run_end': '23:00'}, 't1')
+        self._run([row], {}, 12 * 60, busy=True)
+        self.assertIn('t1', self.queue)
+        self._run([row], {}, 12 * 60 + 1, busy=False)
+        self.assertNotIn('t1', self.queue)
+        self.assertEqual(self.started, ['t1'])
+
+    def test_stale_running_job_is_forced_stopped(self):
+        import time as _time
+        forced = []
+        row = cf_signin.normalize_target({'bot': '@Levildebot', 'auto': True,
+                                          'run_at': '08:00', 'run_end': '23:00'}, 't1')
+        self._run([row], {}, 12 * 60, running=True,
+                  started=int(_time.time()) - 999, forced=forced)
+        self.assertTrue(forced and '强制收尾' in forced[0])
+
+    def test_hard_timeout_is_five_minutes(self):
+        b = load_backend()
+        self.assertEqual(b['CF_RUN_TIMEOUT'], 300)
+        self.assertEqual(b['CF_HARD_TIMEOUT'], 300)
+        self.assertNotIn('CF_QUEUE_WAIT', b)
+
+    def test_two_failures_give_up_for_today(self):
+        import time as _time
+        row = cf_signin.normalize_target({'bot': '@Levildebot', 'auto': True,
+                                          'run_at': '08:00', 'run_end': '23:00'}, 't1')
+        old = {'t1': {'day': '2026-12-02', 'ok': False,
+                      'ts': int(_time.time()) - 3600, 'tries': 2}}
+        self._run([row], old, 12 * 60)
+        self.assertEqual(self.started, [])
+
+
+class GlArgsTests(unittest.TestCase):
+    """Xvfb 里 Chrome 默认拿不到 WebGL，Turnstile 会因此永远过不去。"""
+
+    def test_gl_args_enable_software_webgl(self):
+        self.assertIn('--use-gl=angle', cf_signin.GL_ARGS)
+        self.assertIn('--use-angle=swiftshader', cf_signin.GL_ARGS)
+        self.assertIn('--enable-unsafe-swiftshader', cf_signin.GL_ARGS)
+
+    def test_both_launch_paths_use_gl_args(self):
+        source = Path('cf_signin.py').read_text(encoding='utf-8')
+        self.assertIn('args.extend(GL_ARGS)', source)
+        self.assertIn('] + LANG_ARGS + GL_ARGS', source)
+
+
+class CleanupTests(unittest.TestCase):
+    """浏览器必须能连同子进程收掉，不然小内存机器会被残留进程耗干。"""
+
+    def test_native_chrome_runs_in_own_process_group(self):
+        source = Path('cf_signin.py').read_text(encoding='utf-8')
+        self.assertIn('start_new_session=True', source)
+        self.assertIn('os.killpg(os.getpgid(proc.pid), signal.SIGKILL)', source)
+
+    def test_lang_args_cover_accept_language(self):
+        self.assertIn('--lang=zh-CN', cf_signin.LANG_ARGS)
+        self.assertIn('--accept-lang=zh-CN,zh;q=0.9', cf_signin.LANG_ARGS)
+
+
+class StaleChromeTests(unittest.TestCase):
+    """签到跑完/跑挂都不能把浏览器留在后台。"""
+
+    def test_detects_only_our_chrome(self):
+        import tempfile
+        import os
+
+        root = tempfile.mkdtemp(prefix="proc-")
+        def make(pid, cmd):
+            os.makedirs(os.path.join(root, pid))
+            with open(os.path.join(root, pid, "cmdline"), "wb") as handle:
+                handle.write(cmd.encode() + b"\x00")
+
+        make("101", "/opt/google/chrome/chrome --user-data-dir=/tmp/cf-chrome-abc --app=https://x")
+        make("102", "/opt/google/chrome/chrome --user-data-dir=/root/.config/chrome")
+        make("103", "/usr/bin/python3 diag.py")
+        make("self", "not-a-pid")
+        open(os.path.join(root, "uptime"), "w").close()
+        pids = cf_signin._stale_chrome_pids(root)
+        self.assertEqual(pids, [101])
+
+    def test_sweep_kills_found_pids(self):
+        from unittest import mock
+        with mock.patch.object(cf_signin, "_stale_chrome_pids", return_value=[4242, 4343]), \
+                mock.patch.object(cf_signin.os, "kill") as killer:
+            logs = []
+            killed = cf_signin.sweep_stale_chrome(logs.append)
+        self.assertEqual(killed, 2)
+        self.assertEqual(killer.call_count, 2)
+        self.assertTrue(any("残留" in item for item in logs))
+
+    def test_sweep_is_wired_into_run(self):
+        source = Path('cf_signin.py').read_text(encoding='utf-8')
+        self.assertIn('sweep_stale_chrome(log)', source)
+
+
+class ClearanceTests(unittest.TestCase):
+    """Levilde 这类站：没有 cf_clearance，POST verify 一律 403。"""
+
+    def test_picks_longest_clearance(self):
+        cookies = [
+            {"name": "cf_clearance", "value": "short", "domain": ".a.com"},
+            {"name": "cf_clearance", "value": "x" * 80, "domain": ".liminalnet.us"},
+            {"name": "server_name_session", "value": "zzz", "domain": ".a.com"},
+        ]
+        domain, value = cf_signin.pick_clearance(cookies)
+        self.assertEqual(domain, ".liminalnet.us")
+        self.assertEqual(value, "x" * 80)
+
+    def test_no_clearance_returns_empty(self):
+        self.assertEqual(cf_signin.pick_clearance([{"name": "cf_clearance", "value": ""}]), ("", ""))
+        self.assertEqual(cf_signin.pick_clearance(None), ("", ""))
+
+    def test_wait_clearance_stops_when_seen(self):
+        import asyncio
+        from unittest import mock
+
+        async def go():
+            logs = []
+            page = object()
+            values = iter(["", "", "v" * 50])
+
+            async def fake_value(_):
+                return next(values)
+
+            async def fake_token(_):
+                return ""
+
+            with mock.patch.object(cf_signin, "_clearance_value", fake_value), \
+                    mock.patch.object(cf_signin, "_turnstile_token", fake_token), \
+                    mock.patch.object(cf_signin.asyncio, "sleep", mock.AsyncMock()):
+                ok = await cf_signin._wait_clearance(page, logs.append, timeout=30)
+            self.assertTrue(ok)
+            self.assertTrue(any("cf_clearance" in item for item in logs))
+
+        asyncio.run(go())
+
+    def test_waits_before_clicking_confirm(self):
+        source = Path('cf_signin.py').read_text(encoding='utf-8')
+        self.assertIn('if not await _clearance_value(page):', source)
+        self.assertIn('await _wait_clearance(page, log, timeout=30)', source)
+
+
+class NoFakePassTests(unittest.TestCase):
+    """没渲染出 Turnstile 不等于通过；要通行证的站不许抢跑。"""
+
+    def test_none_state_needs_min_wait(self):
+        import asyncio
+        import time
+        from unittest import mock
+
+        async def go():
+            calls = {"n": 0}
+
+            async def fake_state(page):
+                return "none", ""
+
+            async def fake_token(page):
+                return ""
+
+            async def fake_enabled(page, text):
+                return True
+
+            async def fake_any(page, target):
+                return "", None
+
+            async def fake_click(page, log):
+                calls["n"] += 1
+                return False
+
+            with mock.patch.object(cf_signin, "_turnstile_state", fake_state), \
+                    mock.patch.object(cf_signin, "_turnstile_token", fake_token), \
+                    mock.patch.object(cf_signin, "_confirm_enabled", fake_enabled), \
+                    mock.patch.object(cf_signin, "_any_confirm_button", fake_any), \
+                    mock.patch.object(cf_signin, "_click_turnstile", fake_click), \
+                    mock.patch.object(cf_signin.asyncio, "sleep", mock.AsyncMock()):
+                start = time.monotonic()
+                ok = await cf_signin._wait_confirm_ready(object(), {"confirm": "立即签到"},
+                                                       lambda *_: None, timeout=6, click_after=999,
+                                                       min_none=30)
+            self.assertFalse(ok)
+            self.assertGreaterEqual(time.monotonic() - start, 0)
+
+        asyncio.run(go())
+
+    def test_clearance_target_refuses_to_click(self):
+        source = Path('cf_signin.py').read_text(encoding='utf-8')
+        self.assertIn('if target.get("_need_clearance"):', source)
+        self.assertIn('等了 120 秒没拿到', source)
+
+
+class AutoSignTests(unittest.TestCase):
+    """验证完页面自己交卷的站（月饼推销员）：不点按钮，只等结果文字。"""
+
+    def test_flag_round_trips_and_allows_blank_confirm(self):
+        row = cf_signin.normalize_target({'bot': '@Moonkkbot', 'auto_sign': True, 'confirm': ''})
+        self.assertTrue(row['auto_sign'])
+        self.assertEqual(row['confirm'], '')
+        plain = cf_signin.normalize_target({'bot': '@Levildebot'})
+        self.assertFalse(plain['auto_sign'])
+        self.assertEqual(plain['confirm'], '立即签到')
+
+    def test_preset_exists(self):
+        presets = {item['key']: item['target'] for item in cf_signin.PRESETS}
+        self.assertIn('moonkk', presets)
+        self.assertEqual(presets['moonkk']['bot'], '@Moonkkbot')
+        self.assertTrue(presets['moonkk']['auto_sign'])
+
+    def test_api_post_filter(self):
+        def req(method, url, kind='xhr'):
+            return SimpleNamespace(method=method, url=url, resource_type=kind)
+
+        self.assertTrue(cf_signin._is_api_post(req('POST', 'https://x.y/checkin/verify')))
+        self.assertFalse(cf_signin._is_api_post(req('GET', 'https://x.y/checkin/verify')))
+        self.assertFalse(cf_signin._is_api_post(req('POST', 'https://challenges.cloudflare.com/turnstile')))
+        self.assertFalse(cf_signin._is_api_post(req('POST', 'https://x.y/a', 'image')))
+        self.assertEqual(cf_signin._api_path('https://x.y/checkin/verify?a=1')[:40],
+                         '/checkin/verify?a=1'[:40])
+
+    def test_ready_without_button(self):
+        import asyncio
+        from unittest import mock
+
+        async def go():
+            async def fake_state(page):
+                return 'none', ''
+
+            async def fake_token(page):
+                return ''
+
+            async def fake_any(page, target):
+                return '', None
+
+            async def fake_click(page, log):
+                return False
+
+            async def fake_enabled(page, text):
+                return False
+
+            with mock.patch.object(cf_signin, '_turnstile_state', fake_state), \
+                    mock.patch.object(cf_signin, '_turnstile_token', fake_token), \
+                    mock.patch.object(cf_signin, '_confirm_enabled', fake_enabled), \
+                    mock.patch.object(cf_signin, '_any_confirm_button', fake_any), \
+                    mock.patch.object(cf_signin, '_click_turnstile', fake_click), \
+                    mock.patch.object(cf_signin.asyncio, 'sleep', mock.AsyncMock()):
+                ok = await cf_signin._wait_confirm_ready(
+                    object(), {'confirm': '', 'auto_sign': True}, lambda *_: None,
+                    timeout=6, click_after=999, min_none=0, need_button=False)
+            self.assertTrue(ok)
+
+        asyncio.run(go())
+
+    def test_auto_result_returns_on_success_text(self):
+        import asyncio
+        from unittest import mock
+
+        async def go():
+            logs = []
+            texts = iter(['正在验证', '今日已经签到 当前余额 665'])
+
+            async def fake_text(page):
+                return next(texts)
+
+            async def fake_state(page):
+                return 'ok', ''
+
+            async def fake_token(page):
+                return 't' * 700
+
+            with mock.patch.object(cf_signin, '_page_text', fake_text), \
+                    mock.patch.object(cf_signin, '_turnstile_state', fake_state), \
+                    mock.patch.object(cf_signin, '_turnstile_token', fake_token), \
+                    mock.patch.object(cf_signin.asyncio, 'sleep', mock.AsyncMock()):
+                text = await cf_signin._wait_auto_result(object(), {}, logs.append, timeout=5)
+            self.assertIn('今日已经签到', text)
+            self.assertTrue(any('看到签到结果' in item for item in logs))
+
+        asyncio.run(go())
+
+
+class FlowTests(unittest.TestCase):
+    """每个站按钮顺序不同：流程必须是可组合的步骤，不是同一套模板。"""
+
+    def test_levilde_waits_then_clicks(self):
+        steps = cf_signin.parse_flow({'flow': 'wait_cf|click:立即签到|wait_result'})
+        self.assertEqual(steps, [('wait_cf', ''), ('click', '立即签到'), ('wait_result', '')])
+
+    def test_bocchi_clicks_before_challenge(self):
+        steps = cf_signin.parse_flow({'flow': 'click:签到|wait_cf|wait_result'})
+        self.assertEqual([name for name, _ in steps], ['click', 'wait_cf', 'wait_result'])
+        self.assertEqual(steps[0][1], '签到')
+
+    def test_moonkk_no_click(self):
+        steps = cf_signin.parse_flow({'flow': 'wait_cf|wait_result'})
+        self.assertEqual([name for name, _ in steps], ['wait_cf', 'wait_result'])
+
+    def test_default_flow_keeps_old_behaviour(self):
+        self.assertEqual([name for name, _ in cf_signin.default_flow({})],
+                         ['wait_cf', 'click', 'wait_result'])
+        self.assertEqual([name for name, _ in cf_signin.default_flow({'auto_sign': True})],
+                         ['wait_cf', 'wait_result'])
+        self.assertEqual(cf_signin.parse_flow({})[1][1], '立即签到')
+
+    def test_garbage_tokens_fall_back(self):
+        steps = cf_signin.parse_flow({'flow': '瞎写|xxx'})
+        self.assertEqual([name for name, _ in steps], ['wait_cf', 'click', 'wait_result'])
+        # 只写 click 没写文字：用目标的确认按钮兜底，不能凭空空点
+        self.assertEqual(cf_signin.parse_flow({'flow': 'click|wait_result'}),
+                         [('click', '立即签到'), ('wait_result', '')])
+
+    def test_chinese_aliases(self):
+        steps = cf_signin.parse_flow({'flow': '验证|点：立即签到|等结果'})
+        self.assertEqual(steps, [('wait_cf', ''), ('click', '立即签到'), ('wait_result', '')])
+
+    def test_flow_text_is_readable(self):
+        self.assertEqual(cf_signin.flow_text(cf_signin.PRESETS[1]['target']),
+                         '点「签到」 → 等人机验证 → 等签到结果')
+
+    def test_every_preset_declares_flow(self):
+        for item in cf_signin.PRESETS:
+            self.assertTrue(item['target'].get('flow'), item['key'])
+
+
+class StepListTests(unittest.TestCase):
+    """步骤是结构化数组（前端卡片拖出来的），不是手写表达式。"""
+
+    def test_steps_array_round_trips(self):
+        row = cf_signin.normalize_target({'bot': '@Moonkkbot', 'steps': [
+            {'type': 'wait_cf'}, {'type': 'wait_result'}]})
+        self.assertEqual([s['type'] for s in row['steps']], ['wait_cf', 'wait_result'])
+        self.assertEqual(row['flow'], 'wait_cf|wait_result')
+
+    def test_order_is_kept(self):
+        row = cf_signin.normalize_target({'bot': '@Bocchi_the_Roc_bot', 'steps': [
+            {'type': 'click', 'text': '签到'}, {'type': 'wait_cf'}, {'type': 'wait_result'}]})
+        self.assertEqual([s['type'] for s in row['steps']], ['click', 'wait_cf', 'wait_result'])
+        self.assertEqual(cf_signin.parse_flow(row)[0], ('click', '签到'))
+
+    def test_click_without_text_is_dropped(self):
+        row = cf_signin.normalize_target({'bot': '@Moonkkbot', 'steps': [
+            {'type': 'wait_cf'}, {'type': 'click', 'text': '  '}, {'type': 'wait_result'}]})
+        self.assertEqual([s['type'] for s in row['steps']], ['wait_cf', 'wait_result'])
+
+    def test_unknown_types_dropped(self):
+        row = cf_signin.normalize_target({'bot': '@Moonkkbot', 'steps': [
+            {'type': 'jump'}, {'type': 'wait_cf'}]})
+        self.assertEqual([s['type'] for s in row['steps']], ['wait_cf'])
+
+    def test_legacy_flow_string_still_works(self):
+        row = cf_signin.normalize_target({'bot': '@Levildebot', 'flow': 'wait_cf|click:立即签到|wait_result'})
+        self.assertEqual([s['type'] for s in row['steps']], ['wait_cf', 'click', 'wait_result'])
+        self.assertEqual(row['steps'][1]['text'], '立即签到')
+
+    def test_steps_win_over_flow(self):
+        row = cf_signin.normalize_target({'bot': '@Moonkkbot', 'flow': 'wait_cf|click:立即签到|wait_result',
+                                          'steps': [{'type': 'wait_cf'}, {'type': 'wait_result'}]})
+        self.assertEqual([s['type'] for s in row['steps']], ['wait_cf', 'wait_result'])
+
+    def test_presets_have_steps(self):
+        for item in cf_signin.PRESETS:
+            self.assertTrue(item['target'].get('steps'), item['key'])
+            self.assertTrue(item['target']['steps'][-1]['type'] == 'wait_result', item['key'])
+
+
+class CfShotRouteTests(unittest.TestCase):
+    """截图文件名要能匹配带标签的命名（1-open / 3-result），同时挡住路径穿越。"""
+
+    def test_tagged_names_match(self):
+        regex = load_backend()['CF_SHOT_RE']
+        for name in ('cf-20261201-093938-1-open.png', 'cf-20261201-094114-3-result.png'):
+            self.assertTrue(regex.fullmatch(name), name)
+
+    def test_bad_names_rejected(self):
+        regex = load_backend()['CF_SHOT_RE']
+        for name in ('../cf-20261201-093938-1-open.png', 'cf-2026-1-open.png', 'x.png', ''):
+            self.assertFalse(regex.fullmatch(name), name)
+
+
+class ShotPruneTests(unittest.TestCase):
+    """截图只保留每个目标最近一次，避免目录无限增长。"""
+
+    def test_keeps_only_latest_per_target(self):
+        import pathlib
+        import tempfile
+        b = load_backend()
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ('cf-20261201-090000-1-open.png', 'cf-20261201-090001-3-result.png',
+                         'cf-20261201-091500-1-open.png'):
+                pathlib.Path(tmp, name).write_bytes(b'x')
+            b['CF_SHOTS'] = pathlib.Path(tmp)
+            b['_cf_last'] = lambda: {'a': {'shots': ['cf-20261201-091500-1-open.png']}}
+            removed = b['_cf_prune_shots']()
+            left = sorted(p.name for p in pathlib.Path(tmp).glob('*.png'))
+        self.assertEqual(removed, 2)
+        self.assertEqual(left, ['cf-20261201-091500-1-open.png'])

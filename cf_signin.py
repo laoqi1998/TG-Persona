@@ -1,0 +1,1799 @@
+"""CF 验证签到：Telegram 小程序 + Cloudflare Turnstile。
+
+有些 Telegram bot 的「签到」不是回调按钮，而是打开一个 Mini App（小程序），
+页面里嵌了 Cloudflare Turnstile（自动通过或需手动勾选，没有图片题）。
+这类签到无法只靠 MTProto 完成，必须在真实浏览器里把页面跑起来。
+
+流程：
+1. Telethon 给 bot 发 /start，从面板消息里找到「签到」的 webview 按钮，拿到页面地址；
+2. 调 messages.requestWebView 让 Telegram 签发带 tgWebAppData 的地址（签名由 TG 服务端出，不伪造）；
+3. 本地 Chromium 打开该地址，处理 Turnstile（自动过就直接往下，出现勾选框就点一下）；
+4. 点「立即签到」，回读页面结果。
+
+本模块只做技术执行，不参与账号调度；由 main.py 提供设置、出口与接口。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import random
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+# 只用官方 Chrome：Playwright 自带的 Chromium 在 CF 挑战里基本拿不到 token，
+# 同一个出口 IP 换成官方 Chrome 就能过（实测）。所以不认 chromium/chromium-browser，
+# 也不读 Playwright 的浏览器缓存，找不到就明确报错让用户装。
+CHROME_CANDIDATES = [
+    "/usr/bin/google-chrome-stable",
+    "/usr/bin/google-chrome",
+    "/opt/google/chrome/chrome",
+]
+
+CHROME_DEB_URL = "https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb"
+
+# Xvfb 里没有 GPU，Chrome 默认连 WebGL 都拿不到（getContext('webgl') 返回 null）。
+# Turnstile 要靠 WebGL/canvas 指纹判断真人，拿不到就一直卡在「Verifying...」或者
+# 弹了勾选框也永远拿不到 token。这里强制走 ANGLE 的 SwiftShader 软件渲染，
+# 实测同一台机器、同一个出口 IP，开与不开是「必失败」和「自动通过」的差别。
+GL_ARGS = [
+    "--use-gl=angle",
+    "--use-angle=swiftshader",
+    "--enable-unsafe-swiftshader",
+]
+
+# 只加 --lang 改不了 navigator.languages，真实中文环境报的是 zh-CN,zh。
+LANG_ARGS = ["--lang=zh-CN", "--accept-lang=zh-CN,zh;q=0.9"]
+
+# 与 Telegram Android 内置 webview 接近的 UA，避免一上来就被判成桌面自动化
+WEBAPP_UA = (
+    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
+)
+
+TARGET_FIELDS = ("id", "name", "bot", "start_cmd", "panel_kw", "btn_kw", "confirm", "success_kw",
+                 "auto", "auto_sign", "flow", "steps", "run_at", "run_end")
+
+DEFAULTS = {
+    "name": "",
+    "bot": "",
+    "start_cmd": "/start",
+    "panel_kw": "请选择功能,用户面板",
+    "btn_kw": "签到",
+    "confirm": "立即签到",
+    "success_kw": "签到成功,今日已签到,已签到",
+    "run_at": "08:30",
+    "run_end": "09:00",
+    "auto_sign": False,
+}
+
+# 默认预置（只作为「填入示例」，不自动落库）
+PRESETS = [
+    {
+        "key": "levilde",
+        "label": "Levilde Luminia",
+        "target": {
+            "name": "Levilde Luminia",
+            "bot": "@Levildebot",
+            "start_cmd": "/start",
+            "panel_kw": "请选择功能,用户面板",
+            "btn_kw": "签到",
+            "confirm": "立即签到",
+            "success_kw": "签到成功,今日已签到",
+            "auto_sign": False,
+            "flow": "wait_cf|click:立即签到|wait_result",
+            "steps": [{"type": "wait_cf", "text": ""},
+                      {"type": "click", "text": "立即签到"},
+                      {"type": "wait_result", "text": ""}],
+        },
+    },
+    {
+        "key": "bocchi",
+        "label": "结束バンド-WEB（小程序先点签到）",
+        "target": {
+            "name": "结束バンド-WEB",
+            "bot": "@Bocchi_the_Roc_bot",
+            "start_cmd": "/sign",
+            "panel_kw": "积分余额,STARRY",
+            "btn_kw": "小程序签到",
+            "confirm": "",
+            "success_kw": "签到成功,今日已签到,已经签到",
+            "auto_sign": False,
+            "flow": "click:签到|wait_cf|wait_result",
+            "steps": [{"type": "click", "text": "签到"},
+                      {"type": "wait_cf", "text": ""},
+                      {"type": "wait_result", "text": ""}],
+        },
+    },
+    {
+        "key": "moonkk",
+        "label": "月饼推销员（EmbyGuard）",
+        "target": {
+            "name": "月饼推销员",
+            "bot": "@Moonkkbot",
+            "start_cmd": "/start",
+            "panel_kw": "用户面板,持有月饼",
+            "btn_kw": "签到",
+            "confirm": "",
+            "success_kw": "签到成功,今日已经签到,已经签到",
+            "auto_sign": True,
+            "flow": "wait_cf|wait_result",
+            "steps": [{"type": "wait_cf", "text": ""},
+                      {"type": "wait_result", "text": ""}],
+        },
+    },
+]
+
+MAX_TARGETS = 20
+
+
+# ---------------- 配置 ----------------
+
+def _split(text) -> list:
+    return [part.strip() for part in re.split(r"[,，|]", str(text or "")) if part.strip()]
+
+
+def _text(raw, key, default, limit):
+    value = str(raw.get(key) or "").strip()
+    return (value or default)[:limit]
+
+
+def clock_minutes(text, default=None):
+    """HH:MM（也接受 H:MM）→ 当天分钟数；非法返回 default。"""
+    value = str(text or "").strip()
+    match = re.fullmatch(r"(\d{1,2}):(\d{2})", value)
+    if not match:
+        return default
+    hour, minute = int(match.group(1)), int(match.group(2))
+    if not (0 <= hour <= 24 and 0 <= minute <= 59):
+        return default
+    return min(hour * 60 + minute, 24 * 60)
+
+
+def _clock_text(value, default):
+    minutes = clock_minutes(value, None)
+    if minutes is None:
+        return default
+    return "%02d:%02d" % (minutes // 60, minutes % 60)
+
+
+def window_of(target):
+    """返回 (开始分钟, 结束分钟)。结束没填或比开始早就按开始后 30 分钟算。"""
+    target = target or {}
+    start = clock_minutes(target.get("run_at"), 8 * 60 + 30)
+    raw_end = str(target.get("run_end") or "").strip()
+    end = clock_minutes(raw_end, 0) if raw_end else 0
+    if not end or end <= start:
+        end = min(start + 30, 24 * 60)
+    if end <= start:
+        end = min(start + 1, 24 * 60)
+    return start, end
+
+
+def plan_minute(target, day):
+    """同一天同一目标固定随机落点：进程重启也不会漂移，也不踩整点。"""
+    start, end = window_of(target)
+    rng = random.Random("cfsignin-%s-%s" % (day, (target or {}).get("id") or ""))
+    return rng.randrange(start, max(start + 1, end))
+
+
+def normalize_target(raw, existing_id=""):
+    """把一条前端提交的配置整理成可入库的结构；非法直接抛 ValueError。"""
+    raw = raw if isinstance(raw, dict) else {}
+    row = {}
+    row["name"] = str(raw.get("name") or "").strip()[:60]
+    bot = str(raw.get("bot") or "").strip()
+    if not bot:
+        raise ValueError("缺少目标机器人")
+    bot = bot if bot.startswith("@") else "@" + bot
+    if not re.fullmatch(r"@[A-Za-z][A-Za-z0-9_]{3,31}", bot):
+        raise ValueError("机器人用户名不合法")
+    row["bot"] = bot
+    row["start_cmd"] = _text(raw, "start_cmd", DEFAULTS["start_cmd"], 60)
+    row["panel_kw"] = str(raw.get("panel_kw") or "").strip()[:120]  # 空就是不做面板词校验，别替用户编
+    row["btn_kw"] = _text(raw, "btn_kw", DEFAULTS["btn_kw"], 40)
+    row["auto_sign"] = bool(raw.get("auto_sign"))
+    # 自动签到型没有确认按钮，confirm 允许留空；其余站点仍兜底「立即签到」
+    row["confirm"] = (str(raw.get("confirm") or "").strip()[:40] if row["auto_sign"]
+                      else _text(raw, "confirm", DEFAULTS["confirm"], 40))
+    row["success_kw"] = _text(raw, "success_kw", DEFAULTS["success_kw"], 200)
+    row["auto"] = bool(raw.get("auto"))
+    row["steps"] = normalize_steps(raw.get("steps"))
+    if not row["steps"]:
+        row["steps"] = normalize_steps(
+            [part for part in re.split(r"[|,，;；\n]+", str(raw.get("flow") or "")) if part.strip()],
+            row.get("confirm") or "")
+    row["flow"] = steps_text(row["steps"]) or str(raw.get("flow") or "").strip()[:200]
+    row["run_at"] = _clock_text(raw.get("run_at"), DEFAULTS["run_at"])
+    row["run_end"] = _clock_text(raw.get("run_end"), DEFAULTS["run_end"])
+    row["name"] = row["name"] or row["bot"].lstrip("@")
+    row["id"] = existing_id or uuid.uuid4().hex[:10]
+    return row
+
+
+def load_targets(blob):
+    """settings 里的 JSON 字符串 → 列表（丢弃坏数据，不抛异常）。"""
+    try:
+        rows = json.loads(blob) if isinstance(blob, str) else (blob or [])
+    except Exception:
+        return []
+    out = []
+    for item in rows if isinstance(rows, list) else []:
+        try:
+            out.append(normalize_target(item, existing_id=str(item.get("id") or "")))
+        except Exception:
+            continue
+    return out[:MAX_TARGETS]
+
+
+def upsert_target(targets, row):
+    """按 id 覆盖或追加，返回新列表（不改原对象）。"""
+    rows = [dict(item) for item in (targets or [])]
+    for index, item in enumerate(rows):
+        if item.get("id") == row.get("id"):
+            rows[index] = row
+            return rows
+    if len(rows) >= MAX_TARGETS:
+        raise ValueError("最多保存 %d 个目标" % MAX_TARGETS)
+    rows.append(row)
+    return rows
+
+
+def drop_target(targets, target_id):
+    return [dict(item) for item in (targets or []) if item.get("id") != target_id]
+
+
+# ---------------- 环境探测 ----------------
+
+def chrome_path():
+    """只认官方 Chrome；没有就返回空串（由调用方明确报错，不降级到 Chromium）。"""
+    for path in CHROME_CANDIDATES:
+        if os.path.exists(path):
+            return path
+    return ""
+
+
+def chrome_official(path=""):
+    """路径是不是官方 Chrome（用于环境自检展示）。"""
+    binary = path or chrome_path()
+    return bool(binary) and "google-chrome" in os.path.basename(binary)
+
+
+def playwright_ready():
+    try:
+        import playwright  # noqa: F401
+    except Exception:
+        return False
+    return True
+
+
+FONT_PACKAGES = ["fonts-noto-cjk", "fonts-wqy-zenhei"]
+
+
+def fonts_ready():
+    """有中文字体没？没有的话页面中文会渲染成方块（截图和排版都不对）。"""
+    fc = shutil.which("fc-list")
+    if fc:
+        try:
+            out = subprocess.run([fc, ":lang=zh", "family"], capture_output=True, text=True, timeout=10)
+            if (out.stdout or "").strip():
+                return True
+        except Exception:
+            pass
+    for root in ("/usr/share/fonts", "/usr/local/share/fonts"):
+        for pattern in ("*noto*cjk*", "*wqy*", "*CJK*"):
+            try:
+                if list(Path(root).rglob(pattern)):
+                    return True
+            except Exception:
+                continue
+    return False
+
+
+def env_status():
+    return {
+        "chromium": chrome_path(),
+        "playwright": playwright_ready(),
+        "xvfb": bool(shutil.which("Xvfb")),
+        "fonts": fonts_ready(),
+    }
+
+
+def playwright_version():
+    try:
+        from importlib.metadata import version
+        return version("playwright")
+    except Exception:
+        return ""
+
+
+def chromium_version(path=""):
+    binary = path or chrome_path()
+    if not binary:
+        return ""
+    try:
+        out = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=15)
+        return (out.stdout or out.stderr).strip().splitlines()[0][:60]
+    except Exception:
+        return ""
+
+
+def _meminfo():
+    info = {}
+    try:
+        for line in open("/proc/meminfo"):
+            key, _, rest = line.partition(":")
+            info[key.strip()] = int(rest.strip().split()[0]) // 1024  # MB
+    except Exception:
+        pass
+    return info
+
+
+def system_resources(base_dir=""):
+    """内存 / swap / 磁盘余量：装之前先看能不能装得下。"""
+    mem = _meminfo()
+    target = Path(base_dir or Path.home())
+    try:
+        usage = shutil.disk_usage(str(target))
+        disk_free_gb = round(usage.free / (1024 ** 3), 1)
+        disk_total_gb = round(usage.total / (1024 ** 3), 1)
+    except Exception:
+        disk_free_gb = disk_total_gb = 0.0
+    entries = _swap_entries()
+    return {
+        "swap_min_mb": sum(int(e["size_mb"]) for e in entries if not _swap_ours(e["path"])),
+        "mem_total_mb": mem.get("MemTotal", 0),
+        "mem_available_mb": mem.get("MemAvailable", 0),
+        "swap_total_mb": mem.get("SwapTotal", 0),
+        "swap_free_mb": mem.get("SwapFree", 0),
+        "disk_free_gb": disk_free_gb,
+        "disk_total_gb": disk_total_gb,
+        "disk_path": str(target),
+        "root": hasattr(os, "geteuid") and os.geteuid() == 0,
+    }
+
+
+MIN_DISK_GB = 1.0
+MIN_FREE_MEM_MB = 260
+
+
+def resource_advice(res):
+    """返回 (问题列表, 建议追加的 swap GB)。0 表示不用动。"""
+    problems = []
+    mem_total = int(res.get("mem_total_mb") or 0)
+    mem_avail = int(res.get("mem_available_mb") or 0)
+    swap = int(res.get("swap_total_mb") or 0)
+    disk = float(res.get("disk_free_gb") or 0)
+
+    if disk < MIN_DISK_GB:
+        problems.append("磁盘只剩 %.1fGB，装 Chromium 约需 600MB–1GB（系统库+下载解压）" % disk)
+    if mem_avail and mem_avail < MIN_FREE_MEM_MB:
+        problems.append("当前可用内存只有 %dMB，浏览器起不来或会被系统杀掉" % mem_avail)
+
+    suggest = 0
+    if mem_total and mem_total < 2048:
+        want = 2048 - mem_total
+        want_gb = 1 if want <= 1024 else 2
+        if swap < 1024:
+            suggest = max(suggest, want_gb)
+        elif swap < 2048 and mem_total < 1024:
+            suggest = max(suggest, 1)
+    return problems, suggest
+
+
+def add_swap(size_gb, log):
+    """追加一个 swap 文件（不 swapoff 现有 swap，避免内存不够时把机器顶死）。"""
+    if not (hasattr(os, "geteuid") and os.geteuid() == 0):
+        log("加 swap 需要 root 权限")
+        return {"ok": False, "reason": "need-root"}
+    try:
+        size_gb = int(size_gb)
+    except Exception:
+        size_gb = 1
+    if size_gb not in (1, 2, 4):
+        log("只支持加 1 / 2 / 4 GB")
+        return {"ok": False, "reason": "bad-size"}
+
+    res = system_resources()
+    need = size_gb + 0.3
+    if res["disk_free_gb"] < need:
+        log("磁盘不够：需要 %.1fGB，当前只剩 %.1fGB" % (need, res["disk_free_gb"]))
+        return {"ok": False, "reason": "disk"}
+
+    index = 1
+    while os.path.exists("/swapfile" if index == 1 else "/swapfile%d" % index):
+        index += 1
+    path = "/swapfile" if index == 1 else "/swapfile%d" % index
+    log("创建 %s（%dGB）" % (path, size_gb))
+    ok, _ = _run_step(["fallocate", "-l", "%dG" % size_gb, path], log, timeout=600)
+    if not ok:
+        log("fallocate 失败，改用 dd")
+        ok, _ = _run_step(["dd", "if=/dev/zero", "of=%s" % path, "bs=1M",
+                           "count=%d" % (size_gb * 1024), "status=progress"], log, timeout=900)
+    if not ok:
+        log("创建 swap 文件失败")
+        return {"ok": False, "reason": "create"}
+    _run_step(["chmod", "600", path], log)
+    ok, _ = _run_step(["mkswap", path], log)
+    if not ok:
+        return {"ok": False, "reason": "mkswap"}
+    ok, _ = _run_step(["swapon", path], log)
+    if not ok:
+        return {"ok": False, "reason": "swapon"}
+    try:
+        with open("/etc/fstab", "a", encoding="utf-8") as handle:
+            handle.write("\n# tg-persona CF 验证环境 swap\n%s none swap sw 0 0\n" % path)
+        log("已写入 /etc/fstab，重启后仍然生效")
+    except Exception as error:  # noqa: BLE001
+        log("写入 fstab 失败：%s（本次已生效，重启后失效）" % type(error).__name__)
+    after = system_resources()
+    log("完成：swap 现在共 %dMB" % after["swap_total_mb"])
+    return {"ok": True, "path": path, "resources": after}
+
+
+def _swap_entries():
+    """读 /proc/swaps：当前挂了哪些 swap、各多大、用了多少。"""
+    entries = []
+    try:
+        with open("/proc/swaps", "r", encoding="utf-8") as handle:
+            lines = handle.read().splitlines()[1:]
+    except Exception:  # noqa: BLE001
+        return entries
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        try:
+            size_mb = int(parts[2]) // 1024
+            used_mb = int(parts[3]) // 1024
+        except (TypeError, ValueError):
+            continue
+        entries.append({"path": parts[0], "kind": parts[1],
+                        "size_mb": size_mb, "used_mb": used_mb})
+    return entries
+
+
+def _swap_ours(path):
+    """只认为面板自己加的 /swapfileN（N>=2）可以回收，系统原有的 /swapfile 不动。"""
+    found = re.fullmatch(r"/swapfile(\d+)", str(path or ""))
+    return bool(found) and int(found.group(1)) >= 2
+
+
+def plan_swap(entries, target_gb):
+    """纯计算：把 swap 总量调整到 target_gb 该加多少、该删哪些（便于单测）。"""
+    total_mb = sum(int(e.get("size_mb") or 0) for e in entries)
+    target_mb = int(target_gb) * 1024
+    if target_mb > total_mb:
+        return {"action": "add", "add_mb": target_mb - total_mb, "total_mb": total_mb}
+    if target_mb == total_mb:
+        return {"action": "none", "total_mb": total_mb}
+    removable = sorted([e for e in entries if _swap_ours(e["path"])],
+                       key=lambda e: int(re.sub(r"\D", "", e["path"])), reverse=True)
+    picked, freed = [], 0
+    for entry in removable:
+        if total_mb - freed <= target_mb:
+            break
+        picked.append(entry)
+        freed += int(entry["size_mb"])
+    left = total_mb - freed
+    if left > target_mb + 256:
+        return {"action": "refuse", "reason": "too-large", "left_mb": left, "total_mb": total_mb}
+    return {"action": "remove", "files": picked, "left_mb": left, "total_mb": total_mb}
+
+
+def _fstab_drop(path):
+    try:
+        with open("/etc/fstab", "r", encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+    except Exception:  # noqa: BLE001
+        return
+    kept = [line for line in lines if line.split()[:1] != [path]]
+    if len(kept) != len(lines):
+        with open("/etc/fstab", "w", encoding="utf-8") as handle:
+            handle.write("\n".join(kept) + "\n")
+
+
+def set_swap(target_gb, log):
+    """把 swap 总量改成 target_gb：多了删面板自己加的，少了补一块。"""
+    if not (hasattr(os, "geteuid") and os.geteuid() == 0):
+        log("修改 swap 需要 root 权限")
+        return {"ok": False, "reason": "need-root"}
+    try:
+        target_gb = int(target_gb)
+    except Exception:  # noqa: BLE001
+        return {"ok": False, "reason": "bad-size"}
+    if target_gb < 0 or target_gb > 32:
+        log("swap 总量只支持 0–32 GB")
+        return {"ok": False, "reason": "bad-size"}
+
+    entries = _swap_entries()
+    plan = plan_swap(entries, target_gb)
+    log("当前 swap %dMB，目标 %dGB（%dMB）" % (plan["total_mb"], target_gb, target_gb * 1024))
+    if plan["action"] == "none":
+        log("已经就是这个大小，不用改")
+        return {"ok": True, "changed": False, "resources": system_resources()}
+    if plan["action"] == "refuse":
+        log("没法降到 %dGB：系统原有的 /swapfile 不能动，面板能回收的部分最小只到 %dMB"
+            % (target_gb, plan["left_mb"]))
+        return {"ok": False, "reason": "too-large"}
+
+    if plan["action"] == "add":
+        add_mb = plan["add_mb"]
+        res = system_resources()
+        need_gb = add_mb / 1024.0 + 0.3
+        if res["disk_free_gb"] < need_gb:
+            log("磁盘不够：需要 %.1fGB，当前只剩 %.1fGB" % (need_gb, res["disk_free_gb"]))
+            return {"ok": False, "reason": "disk"}
+        index = 2
+        while os.path.exists("/swapfile%d" % index):
+            index += 1
+        path = "/swapfile%d" % index
+        log("创建 %s（%dMB）" % (path, add_mb))
+        ok, _ = _run_step(["fallocate", "-l", "%dM" % add_mb, path], log, timeout=900)
+        if not ok:
+            log("fallocate 失败，改用 dd")
+            ok, _ = _run_step(["dd", "if=/dev/zero", "of=%s" % path, "bs=1M",
+                               "count=%d" % add_mb, "status=progress"], log, timeout=1200)
+        if not ok:
+            log("创建 swap 文件失败")
+            return {"ok": False, "reason": "create"}
+        log("调整 swap 40%")
+        _run_step(["chmod", "600", path], log)
+        ok, _ = _run_step(["mkswap", path], log)
+        if not ok:
+            return {"ok": False, "reason": "mkswap"}
+        ok, _ = _run_step(["swapon", path], log)
+        if not ok:
+            return {"ok": False, "reason": "swapon"}
+        try:
+            with open("/etc/fstab", "a", encoding="utf-8") as handle:
+                handle.write("\n# tg-persona CF 验证环境 swap\n%s none swap sw 0 0\n" % path)
+        except Exception as error:  # noqa: BLE001
+            log("写入 fstab 失败：%s（本次已生效，重启后失效）" % type(error).__name__)
+        log("调整 swap 90%")
+    else:
+        picked = plan["files"]
+        kept = [e for e in entries if e not in picked]
+        headroom = system_resources()["mem_available_mb"]
+        headroom += sum(int(e["size_mb"]) - int(e["used_mb"]) for e in kept)
+        need = sum(int(e["used_mb"]) for e in picked) + 128
+        if headroom < need:
+            log("不能缩：这些 swap 里还有 %dMB 在用，内存+剩余 swap 只有 %dMB，先等占用降下来再试"
+                % (sum(int(e["used_mb"]) for e in picked), headroom))
+            return {"ok": False, "reason": "busy"}
+        for entry in picked:
+            path = entry["path"]
+            log("回收 %s（%dMB，占用 %dMB）" % (path, entry["size_mb"], entry["used_mb"]))
+            ok, _ = _run_step(["swapoff", path], log, timeout=600)
+            if not ok:
+                log("swapoff 失败，停止缩容（已生效的部分保留）")
+                return {"ok": False, "reason": "swapoff"}
+            try:
+                os.remove(path)
+            except Exception as error:  # noqa: BLE001
+                log("删除文件失败：%s" % type(error).__name__)
+            _fstab_drop(path)
+        log("调整 swap 90%")
+
+    log("调整 swap 100%")
+    after = system_resources()
+    log("完成：swap 现在共 %dMB" % after["swap_total_mb"])
+    return {"ok": True, "changed": True, "resources": after}
+
+
+def env_detail(base_dir=""):
+    """给设置页用的详细状态：路径、版本、缺什么。"""
+    chrome = chrome_path()
+    official = chrome_official(chrome)
+    resources = system_resources(base_dir)
+    problems, suggest = resource_advice(resources)
+    if not fonts_ready():
+        problems = list(problems) + ["缺中文字体，页面中文会显示成方块（点「装中文字体」）"]
+    if not chrome:
+        problems = list(problems) + ["没有检测到官方 Chrome，CF 验证签到需要它（点「装 Chrome」）"]
+    return {
+        "playwright": playwright_ready(),
+        "playwright_version": playwright_version(),
+        "chromium": chrome,
+        "chromium_version": chromium_version(chrome),
+        "chrome_official": official,
+        "xvfb": bool(shutil.which("Xvfb")),
+        "fonts": fonts_ready(),
+        "root": hasattr(os, "geteuid") and os.geteuid() == 0,
+        "ready": bool(playwright_ready() and chrome),
+        "resources": resources,
+        "problems": problems,
+        "suggest_swap_gb": suggest,
+    }
+
+
+_PERCENT_RE = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d+)?)\s*%")
+_SPEED_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([KMGT]i?B)/s", re.I)
+_SIZE_RE = re.compile(r"of\s+(\d+(?:\.\d+)?)\s*([KMGT]i?B)", re.I)
+
+
+def parse_progress(line):
+    """从 pip / playwright / apt 的输出里抠百分比、速度、总量（纯解析，便于单测）。"""
+    text = str(line or "")
+    out = {"percent": None, "speed": "", "total": ""}
+    found = _PERCENT_RE.search(text)
+    if found:
+        value = float(found.group(1))
+        if 0 <= value <= 100:
+            out["percent"] = value
+    speed = _SPEED_RE.search(text)
+    if speed:
+        out["speed"] = "%s %s/s" % (speed.group(1), speed.group(2).replace("i", ""))
+    size = _SIZE_RE.search(text)
+    if size:
+        out["total"] = "%s %s" % (size.group(1), size.group(2).replace("i", ""))
+    return out
+
+
+def stage_plan(target):
+    """安装各阶段的整体进度区间（只装一项时占满 0–100）。"""
+    target = str(target or "all").lower()
+    if target == "playwright":
+        return [("playwright", 0, 100)]
+    if target == "chromium":
+        return [("chromium", 0, 100)]
+    if target == "xvfb":
+        return [("xvfb", 0, 100)]
+    if target == "fonts":
+        return [("fonts", 0, 100)]
+    if target == "swap":
+        return [("swap", 0, 100)]
+    return [("playwright", 0, 25), ("chromium", 25, 80), ("xvfb", 80, 92), ("fonts", 92, 100)]
+
+
+def stage_bounds(target, stage):
+    for name, low, high in stage_plan(target):
+        if name == stage:
+            return low, high
+    return 0, 100
+
+
+def _run_step(cmd, log, timeout=1500, env=None):
+    """流式跑一条安装命令，把每行输出回传，返回 (ok, code)。"""
+    log("$ " + " ".join(cmd))
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, bufsize=1, env=env)
+    except FileNotFoundError:
+        log("命令不存在：%s" % cmd[0])
+        return False, 127
+    started = time.monotonic()
+    try:
+        for line in proc.stdout or []:
+            text = line.rstrip()
+            if text:
+                log(text[:300])
+            if time.monotonic() - started > timeout:
+                proc.kill()
+                log("步骤超时，已终止")
+                return False, -1
+        code = proc.wait(timeout=30)
+    except Exception as error:  # noqa: BLE001
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        log("执行异常：%s" % type(error).__name__)
+        return False, -1
+    return code == 0, code
+
+
+def _apt_install(packages, log):
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        log("当前不是 root，装系统包需要 root 权限")
+        return False
+    env = dict(os.environ)
+    env["DEBIAN_FRONTEND"] = "noninteractive"
+    ok, _ = _run_step(["apt-get", "update", "-qq"], log, timeout=600, env=env)
+    if not ok:
+        log("apt-get update 失败，继续尝试直接安装")
+    ok, code = _run_step(["apt-get", "install", "-y", "-qq"] + list(packages), log, timeout=1500, env=env)
+    return ok
+
+
+def _install_chrome(log):
+    """装官方 Chrome（deb）。Playwright 自带的 Chromium 在 CF 挑战里基本拿不到 token。"""
+    if chrome_path():
+        log("官方 Chrome 已存在：%s" % chrome_path())
+        return True
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        log("当前不是 root，装 Chrome 需要 root 权限")
+        return False
+    deb = "/tmp/google-chrome-stable.deb"
+    log("== 下载 Chrome 安装包")
+    ok, _ = _run_step(["curl", "-L", "--progress-bar", "-o", deb, CHROME_DEB_URL], log, timeout=900)
+    if not ok or not os.path.exists(deb):
+        log("下载失败，检查网络能不能到 dl.google.com")
+        return False
+    log("== 安装 Chrome（%s）" % deb)
+    ok = _apt_install([deb], log)
+    try:
+        os.unlink(deb)
+    except Exception:
+        pass
+    if not ok:
+        log("apt 安装 Chrome 失败")
+        return False
+    version = chromium_version(chrome_path())
+    log("Chrome 就绪：%s" % (version or "版本未知"))
+    return chrome_official()
+
+
+def install_env(target, log, base_dir=""):
+    """按需安装：target = playwright / chromium / xvfb / all。
+
+    只装用户点的那几样；没装 CF 验证签到的用户不会被塞这些东西。
+    """
+    target = str(target or "all").strip().lower()
+    if target not in ("playwright", "chromium", "xvfb", "fonts", "all"):
+        raise ValueError("未知的安装项")
+    want = ["playwright", "chromium", "xvfb", "fonts"] if target == "all" else [target]
+    results = {}
+
+    if "playwright" in want:
+        log("== 安装 Playwright（Python 包，只作驱动，不下载它自带的 Chromium）")
+        ok, code = _run_step([sys.executable, "-m", "pip", "install", "--upgrade",
+                              "--progress-bar", "on", "playwright"], log)
+        if not ok:
+            log("pip 安装失败（退出码 %s）" % code)
+        results["playwright"] = ok
+
+    if "chromium" in want:
+        log("== 安装 Chrome 依赖系统库（libnss3 / libgbm / libatk 等）")
+        deps = ["libnss3", "libnspr4", "libatk1.0-0", "libatk-bridge2.0-0",
+                "libatspi2.0-0", "libcups2", "libdrm2", "libgbm1", "libxkbcommon0",
+                "libxcomposite1", "libxdamage1", "libxfixes3", "libxrandr2",
+                "libpango-1.0-0", "libcairo2", "libasound2", "libx11-xcb1"]
+        if not _apt_install(deps, log):
+            log("系统库安装不完整，浏览器可能起不来（继续尝试装浏览器本体）")
+        browser_ok = _install_chrome(log)
+        if not browser_ok:
+            log("官方 Chrome 没装上：这个功能必须有官方 Chrome，检查网络后重试（不会用 Chromium 顶替）")
+        results["chromium"] = browser_ok
+
+    if "xvfb" in want:
+        log("== 安装 Xvfb（有头模式需要，缺了会自动退到无头）")
+        results["xvfb"] = _apt_install(["xvfb"], log)
+
+    if "fonts" in want:
+        log("== 安装中文字体（页面中文不再显示成方块）")
+        for package in FONT_PACKAGES:
+            if _apt_install([package], log):
+                results["fonts"] = True
+                break
+        else:
+            results["fonts"] = False
+
+    status = env_detail(base_dir)
+    ok = status["ready"]
+    if "xvfb" in want and not status["xvfb"]:
+        ok = False
+    if "fonts" in want and not status["fonts"]:
+        ok = False
+    log("== 结果：%s" % ("环境就绪" if ok else "环境仍不完整，请按日志排查"))
+    return {"ok": ok, "results": results, "status": status}
+
+
+# ---------------- Telegram 侧 ----------------
+
+def _button_kind(button):
+    """把按钮内部真正的类型名带出来（新图层是 KeyboardInlineButton + type 子对象）。"""
+    inner = getattr(button, "type", None) or getattr(button, "button", None)
+    name = type(button).__name__
+    if inner is not None:
+        name = "%s/%s" % (name, type(inner).__name__)
+    return name
+
+
+def _button_url(button):
+    """尽量从各种按钮对象里抠出网页地址（webview / simple webview / url）。"""
+    candidates = [button]
+    for attr in ("button", "web_app", "webview", "type"):
+        nested = getattr(button, attr, None)
+        if nested is not None:
+            candidates.append(nested)
+            for deep in ("button", "web_app", "webview", "type"):
+                deeper = getattr(nested, deep, None)
+                if deeper is not None:
+                    candidates.append(deeper)
+    for item in candidates:
+        value = getattr(item, "url", None)
+        if isinstance(value, str) and value.startswith("http"):
+            return value
+    return ""
+
+
+def _iter_buttons(message):
+    markup = getattr(message, "reply_markup", None)
+    for row in (getattr(markup, "rows", None) or []):
+        for button in (getattr(row, "buttons", None) or []):
+            yield button
+    single = getattr(message, "button", None)
+    if single is not None:
+        yield single
+
+
+def _text_of(message):
+    value = getattr(message, "raw_text", None) or getattr(message, "text", None) or ""
+    return str(value)
+
+
+async def _click_button(message, button, label):
+    """点一个按钮：优先用 Telethon 的消息点击（回调按钮只能这么点）。"""
+    if hasattr(button, "click") and not isinstance(button, type(None)):
+        try:
+            return await button.click()
+        except Exception:  # noqa: BLE001
+            pass
+    return await message.click(text=label)
+
+
+async def _find_webapp_button(client, target, log, allow_click=True):
+    """发 /start，找「签到」按钮并拿到小程序地址。
+
+    三种站都能处理：
+    1. 按钮本身带 webview 地址 —— 直接用；
+    2. 回调按钮，点了才回地址 —— 替你点一次，从回执或新消息里取；
+    3. 回调按钮，点了就是直接签到（bot 回「签到成功」）—— 当成完成，不再开浏览器。
+    """
+    entity = await client.get_entity(target["bot"])
+    sent = await client.send_message(entity, target["start_cmd"])
+    log("已发送 %s 给 %s" % (target["start_cmd"], target["bot"]))
+    keywords = _split(target.get("btn_kw"))
+    panel_words = _split(target.get("panel_kw"))
+    success_words = _split(target.get("success_kw"))
+    base_id = int(getattr(sent, "id", 0) or 0)
+    deadline = time.monotonic() + 45
+    newest_text = ""
+    clicked = {}
+    seen = set()
+    click_at = 0.0
+    clicked_label = ""
+    while time.monotonic() < deadline:
+        messages = await client.get_messages(entity, limit=15)
+        for message in messages:
+            text = _text_of(message)
+            fresh = int(getattr(message, "id", 0) or 0) > base_id
+            if text and (fresh or not newest_text):
+                newest_text = text[:400]
+            if fresh and success_words and any(word in text for word in success_words):
+                log("检测到签到回执：%s" % text[:80].replace("\n", " "))
+                return {"url": "", "direct": True, "text": text[:200], "panel": text}
+            for button in _iter_buttons(message):
+                label = str(getattr(button, "text", "") or "")
+                url = _button_url(button)
+                kind = _button_kind(button)
+                if text or url:
+                    key = (int(getattr(message, "id", 0) or 0), label, url, kind)
+                    if key not in seen:
+                        seen.add(key)
+                        log("候选按钮：%s ｜类型 %s ｜地址 %s" % (label or "(无文字)", kind, url or "无"))
+                if not any(word in label for word in keywords):
+                    continue
+                if url:
+                    log("找到签到按钮：%s" % label)
+                    return {"url": url, "direct": False, "text": label, "panel": text}
+                if not allow_click:
+                    raise RuntimeError(
+                        "签到按钮「%s」是回调型（%s，点了才下发地址或直接签到），"
+                        "「只取地址」不会替你点，请直接点「立即签到」" % (label or "(无文字)", kind))
+                if label in clicked:
+                    continue
+                clicked[label] = time.monotonic()
+                clicked_label = label
+                click_at = time.monotonic()
+                log("「%s」是 %s（没有网页地址），替你点一次，看它是回地址还是直接签到" % (label, kind))
+                try:
+                    answer = await _click_button(message, button, label)
+                except Exception as error:  # noqa: BLE001
+                    log("点击失败：%s" % type(error).__name__)
+                    continue
+                answer_url = str(getattr(answer, "url", "") or "")
+                answer_text = str(getattr(answer, "message", "") or "")
+                if answer_text:
+                    log("点击回执：%s" % answer_text[:60])
+                if answer_url.startswith("http"):
+                    log("点击后拿到小程序地址（回调返回）")
+                    return {"url": answer_url, "direct": False, "text": label, "panel": text}
+        if clicked_label and time.monotonic() - click_at > 20:
+            break
+        await asyncio.sleep(2)
+    if clicked_label:
+        raise RuntimeError(
+            "已点「%s」，但这 20 秒里 bot 既没回地址也没回签到成功，最后一条：%s"
+            % (clicked_label, (newest_text or "无")[:100].replace("\n", " ")))
+    if newest_text:
+        raise RuntimeError("没找到签到按钮，bot 最后回复：%s" % newest_text[:120].replace("\n", " "))
+    raise RuntimeError("没找到签到按钮（bot 未回复或没有可用按钮）")
+
+
+async def _signed_url(client, target, button_url, log):
+    """让 Telegram 服务端签发带 tgWebAppData 的小程序地址。"""
+    from telethon.tl.functions.messages import RequestWebViewRequest
+
+    entity = await client.get_entity(target["bot"])
+    bot = await client.get_input_entity(entity)
+    me = await client.get_input_entity("me")
+    attempts = [("me", me), ("bot", bot)]
+    last_error = None
+    for label, peer in attempts:
+        try:
+            result = await client(RequestWebViewRequest(peer=peer, bot=bot, platform="android", url=button_url))
+            url = str(getattr(result, "url", "") or "")
+            if not url:
+                raise RuntimeError("Telegram 未返回地址")
+            signed = "tgWebAppData" in url
+            log("拿到小程序地址（peer=%s，%s）" % (label, "含签名" if signed else "无签名参数"))
+            return url, signed
+        except Exception as error:  # noqa: BLE001
+            last_error = error
+            log("requestWebView(peer=%s) 失败：%s" % (label, type(error).__name__))
+    raise RuntimeError("获取小程序地址失败：%s" % (type(last_error).__name__ if last_error else "未知"))
+
+
+# ---------------- 浏览器侧 ----------------
+
+CHROME_PROFILE_PREFIX = "cf-chrome-"
+
+
+def _stale_chrome_pids(proc_root="/proc"):
+    """找出面板自己起的 Chrome（临时 profile 前缀），用于清理上次没关干净的残留。"""
+    pids = []
+    try:
+        names = os.listdir(proc_root)
+    except Exception:  # noqa: BLE001
+        return pids
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            with open(os.path.join(proc_root, name, "cmdline"), "rb") as handle:
+                raw = handle.read().replace(b"\x00", b" ").decode("utf-8", "ignore")
+        except Exception:  # noqa: BLE001
+            continue
+        if CHROME_PROFILE_PREFIX in raw and "chrome" in raw.lower():
+            pids.append(int(name))
+    return pids
+
+
+def sweep_stale_chrome(log=None):
+    """收掉上次异常退出留下的浏览器进程：小内存机器上它们会把内存和 swap 吃干。"""
+    killed = 0
+    for pid in _stale_chrome_pids():
+        try:
+            os.kill(pid, signal.SIGKILL)
+            killed += 1
+        except Exception:  # noqa: BLE001
+            continue
+    if killed and log:
+        log("清理上次残留的浏览器进程 %d 个" % killed)
+    return killed
+
+
+_DISPLAY = {"value": "", "proc": None}
+
+
+def ensure_display(width=1366, height=900):
+    """尽量用 Xvfb 跑有头 Chromium：Turnstile 对无头环境更敏感。"""
+    if os.environ.get("DISPLAY"):
+        return os.environ["DISPLAY"]
+    if _DISPLAY["value"]:
+        return _DISPLAY["value"]
+    if not shutil.which("Xvfb"):
+        return ""
+    display = ":99"
+    try:
+        import subprocess
+
+        proc = subprocess.Popen(
+            ["Xvfb", display, "-screen", "0", "%dx%dx24" % (width, height), "-nolisten", "tcp"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        time.sleep(1.2)
+        os.environ["DISPLAY"] = display
+        _DISPLAY.update(value=display, proc=proc)
+        return display
+    except Exception:
+        return ""
+
+
+def _proxy_of(node):
+    if not node:
+        return None
+    kind = str(node.get("type") or "socks5").lower()
+    scheme = "socks5" if kind.startswith("socks") else "http"
+    proxy = {"server": "%s://%s:%s" % (scheme, node.get("host"), int(node.get("port") or 0))}
+    if node.get("user"):
+        proxy["username"] = str(node["user"])
+        proxy["password"] = str(node.get("pass") or "")
+    return proxy
+
+
+async def _turnstile_state(page):
+    """只看 Turnstile 自己的 iframe，避免被页面里「签到成功」之类的历史文案误导。"""
+    frames = []
+    for frame in page.frames:
+        url = getattr(frame, "url", "") or ""
+        if "challenges.cloudflare.com" in url:
+            frames.append(frame)
+    if not frames:
+        return "none", ""
+    for frame in frames:
+        try:
+            text = re.sub(r"\s+", " ", await frame.inner_text("body"))
+        except Exception:
+            continue
+        if re.search(r"(成功|Success|已验证|Verified)", text):
+            return "ok", text[:80]
+        if re.search(r"(失败|错误|无法验证|Error|Verify you are human|重试|Troubleshoot|尝试)", text):
+            return "fail", text[:120]
+    return "wait", ""
+
+
+async def _turnstile_token(page):
+    try:
+        return await page.evaluate(
+            "()=>{try{const t=window.turnstile;return (t&&t.getResponse&&t.getResponse())||''}catch(e){return ''}}")
+    except Exception:
+        return ""
+
+
+async def _click_turnstile(page, log):
+    """点 Turnstile 的勾选框：按 iframe 的真实位置点左侧方块，最接近真人。"""
+    frames = [f for f in page.frames if "challenges.cloudflare.com" in (getattr(f, "url", "") or "")]
+    for frame in frames:
+        try:
+            handle = await frame.frame_element()
+            box = await handle.bounding_box()
+        except Exception:  # noqa: BLE001
+            box = None
+        if not box:
+            continue
+        # 勾选框固定在控件左侧约 20px 处、垂直居中
+        x = box["x"] + 21
+        y = box["y"] + box["height"] / 2
+        try:
+            await page.mouse.move(x - 90, y - 40, steps=12)
+            await page.mouse.move(x - 30, y - 8, steps=10)
+            await page.mouse.move(x, y, steps=8)
+            await page.mouse.down()
+            await page.wait_for_timeout(90)
+            await page.mouse.up()
+            log("按真实位置点了勾选框（x=%.0f y=%.0f）" % (x, y))
+            return True
+        except Exception as error:  # noqa: BLE001
+            log("点勾选框失败：%s" % type(error).__name__)
+    for frame in frames:
+        for selector in ('input[type=checkbox]', '[role=checkbox]', '#cf-stage'):
+            try:
+                locator = frame.locator(selector).first
+                if not await locator.count():
+                    continue
+                await locator.click(timeout=4000, force=True)
+                log("在 iframe 里点了 %s" % selector)
+                return True
+            except Exception:  # noqa: BLE001
+                continue
+    return False
+
+
+async def _confirm_button(page, confirm_text):
+    """只认真正的按钮，避免匹配到包着按钮的大容器。"""
+    for selector in ("button", "[role=button]"):
+        locator = page.locator(selector).filter(has_text=confirm_text).first
+        try:
+            if await locator.count():
+                return locator
+        except Exception:
+            continue
+    return None
+
+
+async def _confirm_enabled(page, confirm_text):
+    button = await _confirm_button(page, confirm_text)
+    if not button:
+        return False
+    try:
+        return await button.is_enabled() and await button.is_visible()
+    except Exception:
+        return False
+
+
+CONFIRM_WORDS = ("立即签到", "确认签到", "点击签到", "签到", "确定", "确认", "继续")
+
+
+def _confirm_texts(target):
+    """确认按钮的文字候选：用户填的优先，再兜底常见写法（不同小程序版本按钮不一样）。"""
+    words = []
+    for value in (target.get("confirm"),) + CONFIRM_WORDS:
+        value = str(value or "").strip()
+        if value and value not in words:
+            words.append(value)
+    return words
+
+
+async def _any_confirm_button(page, target):
+    for text in _confirm_texts(target):
+        button = await _confirm_button(page, text)
+        if button:
+            return text, button
+    return "", None
+
+
+async def _page_text(page):
+    try:
+        return re.sub(r"\s+", " ", await page.inner_text("body"))
+    except Exception:
+        return ""
+
+
+SUCCESS_FALLBACK = ("签到成功", "已经签到", "已签到", "今日已签到")
+
+API_SKIP = ("challenges.cloudflare", "cdn-cgi", "google-analytics", "googletagmanager",
+            "cloudflareinsights", "sentry.io", "doubleclick")
+
+
+def _is_api_post(req):
+    """签到站点的提交接口：POST + xhr/fetch；跳过 CF 自己的挑战与统计上报。"""
+    try:
+        if str(getattr(req, "method", "") or "").upper() != "POST":
+            return False
+        url = str(getattr(req, "url", "") or "")
+        if not url or any(bad in url for bad in API_SKIP):
+            return False
+        kind = str(getattr(req, "resource_type", "") or "")
+        if kind and kind not in ("xhr", "fetch", "other"):
+            return False
+    except Exception:  # noqa: BLE001
+        return False
+    return True
+
+
+def _api_path(url):
+    return re.sub(r"^https?://[^/]+", "", str(url or ""))[:60]
+
+
+def _hit_success(text, target):
+    """先按用户配的关键词，再兜底「已经签到」这类重复签到的提示（重复也算签到成功）。"""
+    words = _split(target.get("success_kw"))
+    if any(word in text for word in words):
+        return True
+    return any(word in text for word in SUCCESS_FALLBACK if word not in words)
+
+
+async def _clearance_domain(page):
+    try:
+        cookies = await page.context.cookies()
+    except Exception:  # noqa: BLE001
+        return ""
+    domain, value = pick_clearance(cookies)
+    return "%s（%d 位）" % (domain, len(value)) if value else ""
+
+
+async def _cookie_names(page):
+    try:
+        cookies = await page.context.cookies()
+    except Exception:  # noqa: BLE001
+        return []
+    return sorted({str(item.get("name") or "") for item in cookies if item.get("name")})
+
+
+async def _clearance_value(page):
+    """读 cf_clearance 的值（HttpOnly，只能从 context.cookies 拿，document.cookie 读不到）。"""
+    try:
+        cookies = await page.context.cookies()
+    except Exception:  # noqa: BLE001
+        return ""
+    name, value = pick_clearance(cookies)
+    return value if name else ""
+
+
+def pick_clearance(cookies):
+    """从 cookie 列表挑出 cf_clearance（可能是多个域，取最长的那个）。"""
+    best = ("", "")
+    for item in cookies or []:
+        if str(item.get("name") or "") != "cf_clearance":
+            continue
+        value = str(item.get("value") or "")
+        if len(value) > len(best[1]):
+            best = (str(item.get("domain") or ""), value)
+    return best
+
+
+async def _wait_clearance(page, log, timeout=75):
+    """等站点把 cf_clearance 种下来。
+
+    有的站（Levilde 这种）验证控件不显形，但后端认 cf_clearance：没有它
+    POST /checkin/verify 直接 403「请求异常」。所以点确认之前必须先等到它。
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = await _clearance_value(page)
+        if value:
+            log("拿到 cf_clearance（%d 位）" % len(value))
+            return True
+        token = await _turnstile_token(page)
+        if token:
+            log("拿到 Turnstile token（%d 位），继续等 cf_clearance" % len(token))
+        await asyncio.sleep(3)
+    log("等了 %d 秒仍没有 cf_clearance" % timeout)
+    return False
+
+
+async def _wait_confirm_ready(page, target, log, timeout=45, click_after=40, min_none=30,
+                              need_button=True):
+    """三种情况都伺候：自己就验证好了 / 要手动点勾 / 干脆没有验证。
+
+    click_after 之前先纯等：Turnstile 接管后常要几十秒自己走完，过早去点勾
+    反而把它拖在「请先完成人机验证」。
+    """
+    clicks = 0
+    last_note = ""
+    confirm_text = str(target.get("confirm") or "立即签到")
+    started = time.monotonic()
+    deadline = started + timeout
+    while time.monotonic() < deadline:
+        state, detail = await _turnstile_state(page)
+        enabled = await _confirm_enabled(page, confirm_text) or bool((await _any_confirm_button(page, target))[1])
+        if not need_button:
+            enabled = True  # 页面验证完自己提交，没有按钮可等
+        if state == "ok":
+            log("Turnstile 已通过（自动通过）")
+            return True
+        if state == "none" and enabled and (time.monotonic() - started) >= min_none:
+            log("等了 %d 秒都没出现 Turnstile 控件，按钮可用" % min_none)
+            return True
+        if state == "fail" and detail and detail != last_note:
+            last_note = detail
+            log("Turnstile 提示：%s" % detail[:80])
+        if enabled and state not in ("wait", "none"):
+            return True
+        token = await _turnstile_token(page)
+        if token:
+            log("拿到 Turnstile token（%d 位）" % len(token))
+            return True
+        if clicks < 3 and (time.monotonic() - started) >= click_after:
+            if await _click_turnstile(page, log):
+                clicks += 1
+                log("人机验证点击次数：%d" % clicks)
+        await asyncio.sleep(2)
+    return False
+
+
+async def _click_confirm(page, target, log):
+    """按候选文字依次找按钮；禁用/找不到就再等一轮。"""
+    for text, button in [(t, await _confirm_button(page, t)) for t in _confirm_texts(target)]:
+        if not button:
+            continue
+        try:
+            for _ in range(4):
+                if await button.is_enabled() and await button.is_visible():
+                    break
+                await asyncio.sleep(1.2)
+            if not await button.is_enabled() or not await button.is_visible():
+                log("「%s」仍是禁用状态" % text)
+                return False, text
+            await button.click(timeout=8000)
+            log("已点击「%s」" % text)
+            return True, text
+        except Exception as error:  # noqa: BLE001
+            log("点击「%s」失败：%s" % (text, type(error).__name__))
+    return False, ""
+
+
+STEP_LABELS = {"wait_cf": "等人机验证", "click": "点「%s」", "wait_result": "等签到结果"}
+STEP_TYPES = ("wait_cf", "click", "wait_result")
+STEP_NAMES = {"wait_cf": "等人机验证", "click": "点击按钮", "wait_result": "等签到结果"}
+STEP_ALIASES = {
+    "wait_cf": "wait_cf", "wait": "wait_cf", "cf": "wait_cf", "verify": "wait_cf",
+    "验证": "wait_cf", "等人机验证": "wait_cf", "等验证": "wait_cf",
+    "click": "click", "点": "click", "点击": "click", "tap": "click",
+    "wait_result": "wait_result", "result": "wait_result", "等结果": "wait_result",
+    "等签到结果": "wait_result",
+}
+STEP_HELP = "wait_cf=等人机验证 / click:文字=点页面按钮 / wait_result=等签到结果"
+
+
+def normalize_steps(raw, fallback_text=""):
+    """前端提交的步骤数组 → [{"type":..., "text":...}]；认不出的丢掉。"""
+    out = []
+    for item in (raw if isinstance(raw, list) else []):
+        if isinstance(item, str):
+            token = item.strip()
+            head, _, arg = token.partition(":")
+            name = STEP_ALIASES.get(head.strip().lower()) or STEP_ALIASES.get(head.strip(), "")
+            text = arg.strip()
+        elif isinstance(item, dict):
+            name = STEP_ALIASES.get(str(item.get("type") or "").strip().lower(), "")
+            text = str(item.get("text") or "").strip()
+        else:
+            continue
+        if name == "click":
+            text = (text or fallback_text or "").strip()[:40]
+            if not text:
+                continue
+            out.append({"type": "click", "text": text})
+        elif name in ("wait_cf", "wait_result"):
+            out.append({"type": name, "text": ""})
+    return out[:12]
+
+
+def steps_text(steps):
+    """步骤数组 → 旧版字符串（数据库/日志里兼容用）。"""
+    parts = []
+    for step in steps or []:
+        if step.get("type") == "click":
+            parts.append("click:%s" % step.get("text", ""))
+        else:
+            parts.append(str(step.get("type") or ""))
+    return "|".join(parts)
+
+
+def default_flow(target):
+    """没配 flow 的老目标按原字段推断，行为不变。"""
+    target = target or {}
+    if target.get("auto_sign"):
+        return [("wait_cf", ""), ("wait_result", "")]
+    return [("wait_cf", ""), ("click", str(target.get("confirm") or "立即签到")),
+            ("wait_result", "")]
+
+
+def parse_flow(target):
+    """「wait_cf|click:立即签到|wait_result」→ 步骤列表；认不出的片段直接丢掉。"""
+    target = target or {}
+    saved = [(item.get("type"), item.get("text") or "")
+             for item in (target.get("steps") or [])
+             if isinstance(item, dict) and item.get("type") in STEP_TYPES]
+    if saved:
+        return saved
+    raw = str(target.get("flow") or "").strip()
+    steps = []
+    for part in (re.split(r"[|,，;；\n]+", raw) if raw else []):
+        part = part.strip()
+        if not part:
+            continue
+        if ":" in part or "：" in part:
+            head, arg = re.split(r"[:：]", part, maxsplit=1)
+        else:
+            head, arg = part, ""
+        name = STEP_ALIASES.get(head.strip().lower()) or STEP_ALIASES.get(head.strip(), "")
+        if name == "click":
+            # 只写 click 没写文字：按目标的确认按钮兜底，别凭空空点
+            arg = arg.strip() or str((target or {}).get("confirm") or "立即签到").strip()
+            if arg:
+                steps.append(("click", arg))
+        elif name:
+            steps.append((name, ""))
+    return steps or default_flow(target)
+
+
+def flow_text(target):
+    """日志 / 面板里展示的中文流程。"""
+    out = []
+    for name, arg in parse_flow(target):
+        label = STEP_LABELS[name]
+        out.append(label % arg if "%s" in label else label)
+    return " → ".join(out)
+
+
+async def _step_wait_cf(page, target, log, timeout=45):
+    """步骤一：等人机验证过。Turnstile 通过 / 拿到 token / 压根没控件都算；
+    有的站还要 cf_clearance 才认，缺了先等一会。"""
+    ready = await _wait_confirm_ready(page, target, log, timeout=timeout, need_button=False)
+    if not ready:
+        raise RuntimeError("人机验证没通过（多半是出口 IP 信誉，换住宅出口再试）")
+    names = await _cookie_names(page)
+    detail = await _clearance_domain(page)
+    log("验证这一步过了，Cookie：%s（cf_clearance 域：%s）"
+        % (", ".join(names) if names else "无", detail or "无"))
+    needs_clearance = any(name == "click" for name, _ in parse_flow(target))
+    if needs_clearance and not await _clearance_value(page):
+        if target.get("_need_clearance"):
+            ok = await _wait_clearance(page, log, timeout=120)
+            names = await _cookie_names(page)
+            log("等完 Cookie：%s" % (", ".join(names) if names else "无"))
+            if not ok:
+                raise RuntimeError("这个站要 cf_clearance 才能签到，等了 120 秒没拿到"
+                                   "（出口 IP 信誉问题，换住宅出口再试）")
+        else:
+            await _wait_clearance(page, log, timeout=30)
+            names = await _cookie_names(page)
+            log("等完 Cookie：%s" % (", ".join(names) if names else "无"))
+    return await _page_text(page)
+
+
+async def _step_click(page, target, arg, log):
+    """步骤二：点页面上写明的那个按钮。"""
+    clicked, used = await _click_confirm(page, {"confirm": arg}, log)
+    if not clicked:
+        raise RuntimeError("页面上没找到可点的「%s」" % arg)
+    await page.wait_for_timeout(3500)
+    text = await _page_text(page)
+    if _hit_success(text, target):
+        return text
+    # 有的站点完还会弹一层「确认 / 确定」；只补点一次，不瞎连点
+    for word in ("确认", "确定", "好的", "继续", "去签到"):
+        if word == used:
+            continue
+        button = await _confirm_button(page, word)
+        if not button:
+            continue
+        try:
+            if not await button.is_enabled() or not await button.is_visible():
+                continue
+            await button.click(timeout=6000)
+            log("又点了「%s」" % word)
+            await page.wait_for_timeout(2500)
+            break
+        except Exception:  # noqa: BLE001
+            continue
+    return await _page_text(page)
+
+
+async def _step_wait_result(page, target, log, timeout=90):
+    """步骤三：盯结果文字（自己交卷的站和点完才交卷的站都适用）。"""
+    started = time.monotonic()
+    deadline = started + timeout
+    text = ""
+    clicks = 0
+    noted_token = False
+    noted_fail = ""
+    while time.monotonic() < deadline:
+        text = await _page_text(page)
+        if _hit_success(text, target):
+            log("看到签到结果（%d 秒）" % int(time.monotonic() - started))
+            return text
+        state, detail = await _turnstile_state(page)
+        if state == "fail" and detail and detail != noted_fail:
+            noted_fail = detail
+            log("Turnstile 提示：%s" % detail[:80])
+        if not noted_token:
+            token = await _turnstile_token(page)
+            if token:
+                noted_token = True
+                log("拿到 Turnstile token（%d 位）" % len(token))
+        if clicks < 2 and (time.monotonic() - started) >= 25 and state in ("wait", "fail"):
+            if await _click_turnstile(page, log):
+                clicks += 1
+        await asyncio.sleep(2)
+    log("等了 %d 秒没看到签到结果" % timeout)
+    return text
+
+
+_wait_auto_result = _step_wait_result  # 旧名字保留，别的地方还在引用
+
+
+async def _drive_page(page, url, target, log, shot_dir, shots, navigate=True):
+    """按 flow 一步步走：页面加载 → 各步骤 → 判定结果。每个站顺序不同，各配各的。"""
+    steps = parse_flow(target)
+    log("流程：%s" % flow_text(target))
+    hits = []
+
+    def _watch_req(req):
+        if not _is_api_post(req):
+            return
+        try:
+            data = req.post_data or ""
+        except Exception:  # noqa: BLE001
+            data = ""
+        headers = req.headers or {}
+        log("签到请求 %s：%d 字节，UA=%s，来源=%s，类型=%s"
+            % (_api_path(req.url), len(data.encode("utf-8")), str(headers.get("user-agent") or "")[:40],
+               str(headers.get("origin") or "")[:40], str(headers.get("content-type") or "")[:30]))
+        try:
+            import json as _json
+            fields = sorted((_json.loads(data) or {}).keys())
+        except Exception:  # noqa: BLE001
+            fields = ["<非JSON>"]
+        log("请求体字段：%s" % ",".join(fields))
+        log("请求头：%s" % ",".join(sorted(str(k).lower() for k in headers.keys())))
+    page.on("request", _watch_req)
+
+    def _watch(resp):
+        if not _is_api_post(resp.request):
+            return
+
+        async def _grab():
+            try:
+                body = await resp.text()
+            except Exception:  # noqa: BLE001
+                body = "<无法读取>"
+            hits.append((_api_path(resp.url), resp.status, body[:200]))
+        try:
+            asyncio.ensure_future(_grab())
+        except Exception:  # noqa: BLE001
+            pass
+    page.on("response", _watch)
+
+    text = ""
+    for attempt in (1, 2, 3):
+        if navigate:
+            await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+        log("小程序页面已加载（第 %d 次）" % attempt)
+        await page.wait_for_timeout(2500)
+        if shot_dir and attempt == 1:
+            shots.append(await _shot(page, shot_dir, "1-open"))
+        text = await _page_text(page)
+        if _hit_success(text, target):
+            log("页面已显示签到结果，不用往下走")
+            break
+        try:
+            for name, arg in steps:
+                if name == "wait_cf":
+                    text = await _step_wait_cf(page, target, log)
+                elif name == "click":
+                    text = await _step_click(page, target, arg, log)
+                else:
+                    text = await _step_wait_result(page, target, log)
+                if _hit_success(text, target):
+                    break
+            break
+        except Exception as error:  # noqa: BLE001
+            text = await _page_text(page)
+            log("第 %d 次流程没走通：%s" % (attempt, str(error)[:100]))
+            if attempt == 3:
+                raise
+            navigate = True
+    if shot_dir:
+        shots.append(await _shot(page, shot_dir, "3-result"))
+    if not _hit_success(text, target) and ("请求异常" in text or "请重新打开页面" in text):
+        if not await _clearance_value(page):
+            log("服务端拒绝且没有 cf_clearance：下次要拿到通行证才点")
+            target["_need_clearance"] = True
+        else:
+            log("服务端拒绝但通行证在，多半是站点风控/频控，不是 CF")
+    if "频繁" in text or "稍后重试" in text:
+        log("站点返回频控：这次别再重试，隔一段时间再来")
+    for path, status, body in hits:
+        log("签到接口 %s %s：%s" % (path, status, body.replace("\n", " ")[:160]))
+    log("页面结果：%s" % text[:120])
+    return {"ok": _hit_success(text, target), "text": text[:400], "shots": shots}
+
+
+def _free_port():
+    import socket
+
+    sock = socket.socket()
+    try:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+    finally:
+        sock.close()
+
+
+def _wait_port(port, timeout=20):
+    import socket
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        sock = socket.socket()
+        sock.settimeout(0.6)
+        try:
+            sock.connect(("127.0.0.1", port))
+            return True
+        except OSError:
+            time.sleep(0.3)
+        finally:
+            sock.close()
+    return False
+
+
+async def _run_native(pw, chrome, display, url, target, proxy_cfg, log, shot_dir, shots):
+    """原生 Chromium 模式：验证期间不连调试通道，过了再接管去点按钮。
+
+    Turnstile 会检测 DevTools 通道（Runtime.enable 之类的副作用），所以挑战开始后
+    任何一次接管都可能让它判失败。这里先让浏览器自己加载、自己验证，等够时间再连。
+    """
+    import shutil
+    import subprocess
+    import tempfile
+
+    last_error = None
+    for attempt, wait in enumerate((12, 18), 1):
+        port = _free_port()
+        profile = tempfile.mkdtemp(prefix="cf-chrome-")
+        args = [
+            chrome,
+            "--no-sandbox",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-dev-shm-usage",
+            "--disable-blink-features=AutomationControlled",
+            "--lang=zh-CN",
+            "--window-size=1366,900",
+            "--window-position=0,0",
+            "--user-data-dir=" + profile,
+            "--remote-debugging-port=%d" % port,
+        ]
+        if proxy_cfg:
+            args.append("--proxy-server=%s" % proxy_cfg["server"])
+        args.extend(LANG_ARGS)
+        args.extend(GL_ARGS)
+        args.append("--app=" + url)
+        env = dict(os.environ)
+        env["DISPLAY"] = display
+        log("原生 %s 第 %d 次：先让它自己验证 %d 秒（这期间不连调试通道）"
+            % ("Chrome" if chrome_official(chrome) else "Chromium", attempt, wait))
+        # 独立进程组：超时/异常时能连同渲染、GPU 子进程一起收掉，不然会留在后台吃内存
+        proc = subprocess.Popen(args, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                start_new_session=True)
+        browser = None
+        try:
+            if not _wait_port(port):
+                raise RuntimeError("原生 Chromium 没起来（端口未监听）")
+            await asyncio.sleep(wait)
+            browser = await pw.chromium.connect_over_cdp("http://127.0.0.1:%d" % port)
+            context = browser.contexts[0] if browser.contexts else await browser.new_context()
+            context.set_default_timeout(20000)
+            page = context.pages[0] if context.pages else await context.new_page()
+            await page.bring_to_front()
+            state, _ = await _turnstile_state(page)
+            token = await _turnstile_token(page)
+            log("接管时验证状态：%s%s" % (state, "，已拿到 token" if token else ""))
+            # state=none 只说明这一刻没看到 Turnstile 的 iframe（页面可能还没渲染完），
+            # 不能当成已通过；要以「按钮真的可用 / 真的拿到 token」为准。
+            cookies = []
+            try:
+                cookies = sorted({item.get("name") for item in await context.cookies() if item.get("name")})
+            except Exception:  # noqa: BLE001
+                pass
+            log("Cookie：%s" % (", ".join(cookies) if cookies else "无（没有 cf_clearance）"))
+            has_click = any(name == "click" for name, _ in parse_flow(target))
+            auto = not has_click
+            # 自动签到型没有按钮可等，判定阈值只要 30 秒；有按钮的站得给足渲染时间
+            if await _wait_confirm_ready(page, target, log, timeout=(45 if auto else 110),
+                                         need_button=not auto):
+                if auto:
+                    body = await _page_text(page)
+                    if len(body.strip()) < 20:
+                        raise RuntimeError("页面没渲染出内容，改走 Playwright 通道")
+                log("验证已通过，开始%s" % ("等页面自动签到" if auto else "点签到"))
+                return await _drive_page(page, url, target, log, shot_dir, shots, navigate=False)
+            state, _ = await _turnstile_state(page)
+            last_error = RuntimeError("Turnstile 没通过（状态 %s）" % state)
+        except Exception as error:  # noqa: BLE001
+            last_error = error
+            log("第 %d 次原生模式失败：%s" % (attempt, str(error)[:70]))
+        finally:
+            try:
+                if browser is not None:
+                    await browser.close()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except Exception:  # noqa: BLE001
+                try:
+                    proc.kill()
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                proc.wait(timeout=6)
+            except Exception:  # noqa: BLE001
+                pass
+            shutil.rmtree(profile, ignore_errors=True)
+    raise RuntimeError("原生模式都没过验证：%s" % (str(last_error)[:80] if last_error else ""))
+
+
+async def run_browser(url, target, proxy, log, shot_dir=None):
+    """打开小程序页面 → 过 Turnstile → 点签到 → 回读结果。"""
+    from playwright.async_api import async_playwright
+
+    chrome = chrome_path()
+    if not chrome:
+        raise RuntimeError("没有检测到官方 Chrome，CF 验证签到需要它：点「装 Chrome」，"
+                           "或手动装 google-chrome-stable")
+    display = ensure_display()
+    headless = not bool(display)
+    proxy_cfg = _proxy_of(proxy)
+    log("环境：%s，浏览器 %s" % ("有头 + Xvfb" if display else "无头（没有 Xvfb）",
+                             chromium_version(chrome) or chrome))
+    signed_proxy = bool((proxy_cfg or {}).get("username"))
+    if proxy_cfg:
+        log("出口：代理 %s%s" % (proxy_cfg.get("server") or "",
+                            "（带账号密码，走 Playwright 认证通道）" if signed_proxy else ""))
+    else:
+        log("出口：本机直连")
+    shots = []
+    sweep_stale_chrome(log)
+    async with async_playwright() as pw:
+        # --proxy-server 带不了账号密码，带认证的节点只能走 Playwright 的代理通道
+        if display and not signed_proxy:
+            try:
+                return await _run_native(pw, chrome, display, url, target, proxy_cfg, log, shot_dir, shots)
+            except Exception as error:  # noqa: BLE001
+                log("原生模式没成（%s），退回 Playwright 启动" % str(error)[:60])
+
+        browser = await pw.chromium.launch(
+            executable_path=chrome,
+            headless=headless,
+            ignore_default_args=["--enable-automation"],
+            args=[
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-blink-features=AutomationControlled",
+                "--lang=zh-CN",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--window-size=1280,900",
+            ] + LANG_ARGS + GL_ARGS,
+        )
+        context_kwargs = {"locale": "zh-CN", "timezone_id": "Asia/Shanghai",
+                          "viewport": {"width": 1280, "height": 900}}
+        if proxy_cfg:
+            context_kwargs["proxy"] = proxy_cfg
+        context = await browser.new_context(**context_kwargs)
+        context.set_default_timeout(20000)
+        await context.add_init_script(
+            "Object.defineProperty(navigator,'webdriver',{get:()=>undefined});"
+            "window.chrome=window.chrome||{runtime:{}};"
+        )
+        page = await context.new_page()
+        try:
+            return await _drive_page(page, url, target, log, shot_dir, shots)
+        finally:
+            await context.close()
+            await browser.close()
+
+
+async def _shot(page, shot_dir, tag):
+    try:
+        Path(shot_dir).mkdir(parents=True, exist_ok=True)
+        name = "cf-%s-%s.png" % (time.strftime("%Y%m%d-%H%M%S"), tag)
+        await page.screenshot(path=str(Path(shot_dir) / name))
+        return name
+    except Exception:
+        return ""
+
+
+# ---------------- 对外入口 ----------------
+
+async def prepare(client, target, emit, allow_click=True):
+    """Telegram 侧：找按钮 + 拿签名地址。浏览器侧不在这里做，避免长期占用账号锁。"""
+    button = await _find_webapp_button(client, target, emit, allow_click=allow_click)
+    if button.get("direct"):
+        emit("这个站的签到按钮是回调直签，点一下就签好了，不用开浏览器")
+        return {"url": "", "signed": False, "direct": True, "text": button.get("text") or "",
+                "button": button}
+    url, signed = await _signed_url(client, target, button["url"], emit)
+    if not signed:
+        emit("警告：地址里没有 tgWebAppData，页面可能认不出登录态")
+    return {"url": url, "signed": signed, "direct": False, "text": "", "button": button}
+
+
+async def run_target(client, target, proxy=None, shot_dir=None, dry=False, log=None):
+    """完整跑一次：Telegram 取地址 →（可选）浏览器执行。"""
+    steps = []
+
+    def emit(message):
+        steps.append({"t": time.strftime("%H:%M:%S"), "msg": str(message)[:300]})
+        if log:
+            log(message)
+
+    emit("开始：%s（%s）" % (target.get("name") or target.get("bot"), target.get("bot")))
+    prepared = await prepare(client, target, emit, allow_click=not dry)
+    if prepared.get("direct"):
+        emit("完成：回调直签成功")
+        return {"ok": True, "steps": steps, "url": "", "signed": False,
+                "text": prepared.get("text") or "已直接签到", "shots": []}
+    if dry:
+        emit("仅取地址，不打开浏览器")
+        return {"ok": True, "steps": steps, "url": prepared["url"], "signed": prepared["signed"],
+                "text": "", "shots": []}
+    result = await run_browser(prepared["url"], target, proxy, emit, shot_dir=shot_dir)
+    emit("完成：%s" % ("签到成功" if result["ok"] else "未命中成功关键词"))
+    result.update({"steps": steps, "url": prepared["url"], "signed": prepared["signed"]})
+    return result
