@@ -21,6 +21,7 @@ import logging
 import math
 import os
 from pathlib import Path
+from urllib.parse import quote
 import random
 import re
 import secrets
@@ -37,6 +38,7 @@ import uuid
 import shutil
 import zlib
 import persona_store
+import proxy_kernel
 import persona_features
 import emby_keepalive
 from telethon.extensions import markdown as telethon_markdown
@@ -113,7 +115,10 @@ def load_backend():
                         'TEXT_CAPTCHA_PROMPT', 'TEXT_CAPTCHA_WORDS', 'TEXT_CAPTCHA_ACTION_WORDS',
                         '_REDPACKET_REPEAT_WORDS', '_REDPACKET_BLOCK_WORDS', '_REDPACKET_EXPIRED_WORDS',
                         '_REDPACKET_SUCCESS_WORDS', '_REDPACKET_HINT_WORDS', '_REDPACKET_RESULT_LABELS',
-                        'EMOJI_SEQ_WORDS', '_EMOJI_CHAR_RE', '_EMOJI_SPLIT_RE', 'SESSION_PROBE_GRACE'}
+                        'EMOJI_SEQ_WORDS', '_EMOJI_CHAR_RE', '_EMOJI_SPLIT_RE', 'SESSION_PROBE_GRACE',
+                        'FLOOD_GATE_MAX_WAIT', '_flood_gate', '_flood_gate_lock',
+                        'NOTIFY_DIGEST_ITEMS', '_notify_digest_lock',
+                        'PROXY_TYPES', 'PROXY_MAX_NODES'}
     selected = []
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -121,9 +126,9 @@ def load_backend():
             selected.append(node)
         elif isinstance(node, ast.Assign) and all(isinstance(t, ast.Name) and t.id in safe_assignments for t in node.targets):
             selected.append(node)
-    names = {name: globals()[name] for name in ('ast', 'asyncio', 'base64', 'OrderedDict', 'datetime',
+    names = {name: globals()[name] for name in ('quote', 'ast', 'asyncio', 'base64', 'OrderedDict', 'datetime',
              'timezone', 'timedelta', 'hashlib', 'hmac', 'ipaddress', 'json', 'math', 'random', 're',
-               'secrets', 'socket', 'sqlite3', 'struct', 'time', 'zlib', 'difflib', 'threading', 'gzip', 'itertools', 'ContextVar', 'uuid', 'shutil', 'telethon_markdown', 'persona_store', 'persona_features', 'emby_keepalive')}
+               'secrets', 'socket', 'sqlite3', 'struct', 'time', 'zlib', 'difflib', 'threading', 'gzip', 'itertools', 'ContextVar', 'uuid', 'shutil', 'telethon_markdown', 'persona_store', 'proxy_kernel', 'persona_features', 'emby_keepalive')}
     names.update(__file__=str(SOURCE), BaseModel=Model, Optional=Optional, List=List, Field=lambda default=None, **kw: default, Request=SimpleNamespace,
                   HTTPException=HTTPException, JSONResponse=Response, Response=Response, os=os, io=io,
                   log=Mock(), errors=SimpleNamespace(FloodWaitError=FloodWait, RPCError=RPCError,

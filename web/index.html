@@ -53,8 +53,9 @@ a{color:var(--acc);text-decoration:none}
 header{position:sticky;top:0;z-index:50;display:flex;align-items:center;gap:10px;padding:12px 16px;
   background:rgba(8,9,13,.72);backdrop-filter:saturate(160%) blur(14px);border-bottom:1px solid var(--hair)}
 .logo{display:flex;align-items:center;gap:9px;font-weight:700;font-size:15px;letter-spacing:.4px}
-.logo .dot{width:8px;height:8px;border-radius:50%;background:var(--acc);box-shadow:0 0 0 3px var(--acc-soft)}
-.logo .dot.on{background:var(--ok);box-shadow:0 0 0 3px var(--ok-soft);animation:pulse 2s infinite}
+.logo .dot{width:8px;height:8px;border-radius:50%;background:var(--dim);box-shadow:0 0 0 3px transparent}
+/* 在线呼吸点跟随主题色，和「退出面板」前面那点一致；离线态用暗色区分 */
+.logo .dot.on{background:var(--acc);box-shadow:0 0 0 3px var(--acc-soft);animation:pulse 2s infinite}
 .logo small{color:var(--dim);font-weight:400;font-size:11px;letter-spacing:1.4px}
 .spacer{flex:1}
 @media(max-width:560px){header{gap:6px;padding:10px}.logo{font-size:12px;gap:5px}.logo small{display:none}#accountTop{max-width:112px!important;min-width:0;padding:7px}#btnPanelOut{padding:8px;font-size:11px}#btnTheme{flex-shrink:0}}
@@ -794,8 +795,8 @@ button:disabled:hover{transform:none!important}.grow,.flex>*{min-width:0}pre{max
 
 /* 应用顶栏与仪表板导航 */
 header{min-height:62px;padding:10px max(16px,calc((100vw - 1120px)/2));background:var(--header-bg);border-color:var(--hair);backdrop-filter:saturate(130%) blur(18px)}
-.logo{font-weight:760;letter-spacing:.065em}.logo .dot,.lg-logo .dot{background:var(--acc);box-shadow:0 0 0 4px var(--acc-soft)}
-.logo .dot.on{background:var(--ok);box-shadow:0 0 0 4px var(--ok-soft)}
+.logo{font-weight:760;letter-spacing:.065em}.logo .dot{background:var(--acc);box-shadow:0 0 0 3px var(--acc-soft)}.lg-logo .dot{background:var(--acc);box-shadow:0 0 0 4px var(--acc-soft)}
+.logo .dot.on{background:var(--acc);box-shadow:0 0 0 3px var(--acc-soft)}
 #accountTop{background-color:var(--panel);border-color:var(--hair2);font-weight:600}
 /* 顶部三段统一为像素开关的玻璃胶囊风格 */
 #accountTop,#btnPanelOut{
@@ -1220,6 +1221,122 @@ html[data-palette="capsule"][data-theme="dark"]{
 .theme-color-copy b{font-size:13px;font-weight:700;color:var(--txt);line-height:1.35}
 .theme-color-copy small{font-size:10.5px;color:var(--dim);line-height:1.35}
 @media(max-width:360px){.theme-color-grid{grid-template-columns:1fr}.theme-color-choice{padding:9px 10px}}
+
+/* ---------- 通知开关（参考 uiverse.io/JkHuger/warm-panther-53 的凹槽滑块，颜色换成主题变量） ---------- */
+.uiv-switches{display:flex;flex-direction:column;gap:10px;margin-top:14px}
+.uiv-row{display:flex;align-items:center;gap:12px;padding:9px 11px;border:1px solid var(--hair2);border-radius:12px;background:var(--panel2)}
+.uiv-copy{display:flex;flex-direction:column;gap:1px;min-width:0;flex:1}
+.uiv-copy b{font-size:13px;font-weight:650;color:var(--txt)}
+.uiv-copy small{font-size:10.5px;color:var(--dim);line-height:1.35}
+.uiv-sw{position:relative;flex:none;width:46px;height:26px;padding:0;border-radius:13px;border:1px solid var(--hair2);
+  background:#0c0d12;box-shadow:inset 0 2px 6px rgba(0,0,0,.65);cursor:pointer;transition:background .22s,box-shadow .22s}
+.uiv-sw::after{content:"";position:absolute;top:3px;left:3px;width:18px;height:18px;border-radius:50%;
+  background:linear-gradient(180deg,#b9bfcc,#7d8492);box-shadow:0 1px 2px rgba(0,0,0,.5);
+  transition:left .26s cubic-bezier(.34,1.56,.64,1),background .22s}
+.uiv-sw.on{background:var(--acc-soft);border-color:var(--acc-border,rgba(143,125,255,.4));box-shadow:inset 0 1px 3px rgba(0,0,0,.4),0 0 0 3px var(--acc-soft)}
+.uiv-sw.on::after{left:23px;background:linear-gradient(180deg,var(--acc),var(--acc))}
+.uiv-sw:active::after{width:22px}
+
+/* ---------- 账号限流冷却条 ---------- */
+.fb-ico svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;animation:fbSpin 6s linear infinite}
+@keyframes fbSpin{to{transform:rotate(360deg)}}
+.flood-bar{display:flex;align-items:center;gap:9px;margin:10px 0 0;padding:8px 11px;border-radius:12px;
+  border:1px solid var(--acc-border,rgba(143,125,255,.35));background:var(--acc-soft);color:var(--txt);
+  font-size:12.5px;position:relative;overflow:hidden}
+.flood-bar .fb-ico{font-size:14px;line-height:1}
+.flood-bar .fb-text{display:flex;flex-direction:column;gap:1px;min-width:0}
+.flood-bar .fb-text b{font-size:12.5px;font-weight:650}
+.flood-bar .fb-text small{font-size:11px;color:var(--dim);font-variant-numeric:tabular-nums}
+.flood-bar .fb-track{position:absolute;left:0;right:0;bottom:0;height:2px;background:rgba(255,255,255,.08)}
+.flood-bar .fb-track i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--acc),transparent);transition:width .9s linear}
+.flood-bar.done .fb-track i{width:100%!important}
+
+/* ---------- 登录设备 ---------- */
+.dev-head{display:flex;align-items:flex-start;gap:10px}
+.dev-hint{flex:1;font-size:11.5px;line-height:1.55;color:var(--dim)}
+.uiv-refresh{flex:none;width:32px;height:32px;display:grid;place-items:center;border-radius:10px;border:1px solid var(--hair2);
+  background:var(--panel2);color:var(--dim);cursor:pointer;transition:.2s}
+.uiv-refresh:hover{color:var(--acc);border-color:var(--acc-border,rgba(143,125,255,.4));transform:rotate(-18deg)}
+.uiv-refresh svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.dev-list{display:flex;flex-direction:column;gap:8px;margin-top:12px}
+.dev-empty{padding:14px;text-align:center;font-size:12px;color:var(--dim);border:1px dashed var(--hair2);border-radius:12px}
+.dev-item{display:flex;align-items:center;gap:10px;padding:10px 11px;border:1px solid var(--hair2);border-radius:12px;background:var(--panel2)}
+.dev-item.self{border-color:var(--acc-border,rgba(143,125,255,.4));background:var(--acc-soft)}
+.dev-ico{flex:none;width:30px;height:30px;display:grid;place-items:center;border-radius:9px;background:rgba(255,255,255,.05);color:var(--acc)}
+.dev-ico svg{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round}
+.dev-item.self .dev-ico{background:var(--acc);color:#0c0a14;box-shadow:0 0 0 3px var(--acc-soft)}
+.dev-item.self .dev-ico svg{stroke-width:2.1}
+.dev-main{min-width:0;flex:1;display:flex;flex-direction:column;gap:2px}
+.dev-name{font-size:12.5px;font-weight:650;color:var(--txt);display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.dev-name em{font-style:normal;font-size:10px;padding:1px 6px;border-radius:999px;background:var(--acc-soft);color:var(--acc);border:1px solid var(--acc-border,rgba(143,125,255,.35))}
+.dev-meta{font-size:10.5px;color:var(--dim);line-height:1.45;overflow-wrap:anywhere}
+/* 出口IP设置：节点列表 */
+.pxy-now{display:flex;align-items:center;gap:8px;padding:9px 12px;border-radius:12px;border:1px solid var(--acc-border,rgba(143,125,255,.35));background:var(--acc-soft);margin-bottom:10px}
+.pxy-now span{font-size:11px;color:var(--dim)}
+.pxy-now b{font-size:12.5px;color:var(--acc);font-weight:650;overflow-wrap:anywhere}
+.pxy-list{display:flex;flex-direction:column;gap:8px}
+.pxy-row{display:flex;align-items:center;gap:10px;padding:9px 11px;border-radius:12px;border:1px solid var(--hair2);background:rgba(255,255,255,.02);cursor:pointer;transition:.2s}
+.pxy-row.on{border-color:var(--acc-border,rgba(143,125,255,.45));background:var(--acc-soft)}
+.pxy-ico{flex:none;width:28px;height:28px;display:grid;place-items:center;border-radius:9px;background:rgba(255,255,255,.05);color:var(--acc)}
+.pxy-ico svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round}
+.pxy-main{min-width:0;flex:1}
+.pxy-name{font-size:12.5px;font-weight:650;color:var(--txt);display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.pxy-name em{font-style:normal;font-size:10px;padding:1px 6px;border-radius:999px;background:var(--acc-soft);color:var(--acc);border:1px solid var(--acc-border,rgba(143,125,255,.35))}
+.pxy-addr{font-size:10.5px;color:var(--dim);overflow-wrap:anywhere}
+.pxy-ops{flex:none;display:flex;gap:6px}
+.pxy-ops button{height:26px;padding:0 9px;border-radius:8px;border:1px solid var(--hair2);background:transparent;color:var(--dim);font-size:11px;cursor:pointer;transition:.2s}
+.pxy-ops button:hover{color:var(--txt);border-color:var(--acc-border,rgba(143,125,255,.35))}
+.pxy-ops .pxy-del:hover{color:#ff8a8a;border-color:rgba(255,120,120,.45)}
+.pxy-add{margin-top:14px;padding-top:12px;border-top:1px solid var(--hair2)}
+.pxy-pro{margin-top:16px;padding-top:14px;border-top:1px solid var(--hair2)}
+.pxy-sub{margin-top:16px;padding-top:14px;border-top:1px dashed var(--hair2)}
+.pxy-sub .pxy-add{border-top:none;padding-top:8px}
+.pxy-pro>.sub-fold{margin-top:10px;background:rgba(255,255,255,.015);padding:10px 11px}
+.pxy-pro>.sub-fold .fold-h{font-size:12.5px;font-weight:600;color:var(--txt)}
+.pxy-pro>.sub-fold .fold-h .lbl{display:flex;align-items:center;gap:7px;min-width:0}
+.pxy-pro>.sub-fold .fold-h .lbl svg{width:14px;height:14px;flex:none;fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round;color:var(--acc)}
+.pxy-pro>.sub-fold .cnt{margin-left:auto;font-size:10.5px;color:var(--dim);font-variant-numeric:tabular-nums;white-space:nowrap}
+.pxy-pro>.sub-fold .arrow{margin-left:6px}
+.pxy-pro>.sub-fold>.fold-b{margin-top:11px}
+.pxy-pro>.sub-fold .pxy-why{margin-bottom:10px}
+.pxy-sub{border-top:none;margin-top:0;padding-top:0}
+.pxy-acct-top{display:flex;align-items:center;gap:10px;padding:2px 0 10px;border-bottom:1px solid var(--hair)}
+.pxy-acct-top .switch{flex:none;margin-left:auto}
+.pxy-acct-row{display:flex;align-items:center;gap:10px}
+.pxy-acct-row .pxy-main{min-width:0;flex:1}
+.pxy-acct-row select{max-width:56%;flex:none}
+.pxy-acct-row.off select{opacity:.55}
+.pxy-protos{display:flex;flex-wrap:wrap;gap:4px;align-items:center}
+.pxy-protos b{margin-right:4px}
+.pxy-submeta{display:grid;grid-template-columns:1fr 1fr;gap:10px;align-items:end}
+.pxy-submeta>div{min-width:0}
+.pxy-submeta select,:is(.pxy-submeta>div)>select{width:100%;min-width:0;text-overflow:ellipsis}
+.pxy-tag{font-size:9.5px;padding:1px 6px;border-radius:999px;border:1px solid var(--hair2);color:var(--dim)}
+.pxy-tag.ok{color:var(--acc);border-color:var(--acc-border,rgba(143,125,255,.35))}
+.pxy-search{margin:8px 0}
+.pxy-cand{max-height:340px;overflow:auto;display:flex;flex-direction:column;gap:6px}
+.pxy-pro-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px}
+.pxy-pro-head b{font-size:12.5px;color:var(--txt)}
+.pxy-kstate{font-size:10.5px;padding:2px 8px;border-radius:999px;border:1px solid var(--hair2);color:var(--dim)}
+.pxy-kstate.on{color:var(--acc);border-color:var(--acc-border,rgba(143,125,255,.35));background:var(--acc-soft)}
+.pxy-why{font-size:10.5px;line-height:1.6;color:var(--dim);background:rgba(255,255,255,.02);border:1px solid var(--hair2);border-radius:10px;padding:8px 10px}
+.pxy-why code{font-family:inherit;color:var(--acc)}
+.pxy-kernels{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap}
+.pxy-kcard{flex:1 1 180px;min-width:0;border:1px solid var(--hair2);border-radius:12px;padding:9px 10px;cursor:pointer;background:rgba(255,255,255,.02);transition:.2s}
+.pxy-kcard.on{border-color:var(--acc-border,rgba(143,125,255,.45));background:var(--acc-soft)}
+.pxy-kcard h4{margin:0 0 4px;font-size:12px;color:var(--txt);display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.pxy-kcard h4 em{font-style:normal;font-size:9.5px;padding:1px 6px;border-radius:999px;background:rgba(255,255,255,.06);color:var(--dim)}
+.pxy-kcard p{margin:0;font-size:10.5px;line-height:1.5;color:var(--dim)}
+.pxy-kcard p b{color:var(--txt);font-weight:600}
+
+/* 踢出：参考 uiverse.io/vinodjangid07/smart-emu-83 的圆形图标按钮，悬停展开文字 */
+.dev-kick{flex:none;display:inline-flex;align-items:center;gap:0;height:32px;padding:0 8px;border-radius:16px;border:1px solid var(--hair2);
+  background:rgba(255,90,90,.08);color:#ff8a8a;cursor:pointer;font-size:11px;font-weight:600;overflow:hidden;transition:.28s}
+.dev-kick svg{width:14px;height:14px;flex:none;fill:currentColor}
+.dev-kick span{max-width:0;opacity:0;white-space:nowrap;transition:max-width .28s ease,opacity .28s,margin .28s}
+.dev-kick:hover,.dev-kick:focus-visible{background:rgba(255,90,90,.16);border-color:rgba(255,120,120,.45)}
+.dev-kick:hover span,.dev-kick:focus-visible span{max-width:48px;opacity:1;margin-left:5px}
+@media(max-width:560px){.uiv-row{padding:8px 10px}.flood-bar{font-size:12px}}
 </style>
 <style>
 /* ---------- 主题组件：主题 / 组件 ---------- */
@@ -1797,6 +1914,11 @@ label:hover input[type="checkbox"]:not(:checked):not(:disabled)+.tick{background
         <div class="ai-bot-canvas" id="overviewBotCanvas" aria-hidden="true"></div>
         <div class="ai-bot-caption"><span class="ai-bot-label">休眠</span></div>
       </div>
+    </div>
+    <div class="flood-bar hidden" id="floodBar" role="status" aria-live="polite">
+      <span class="fb-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.2 2"/></svg></span>
+      <span class="fb-text"><b id="floodLabel">账号限流冷却</b><small id="floodTime">--</small></span>
+      <span class="fb-track"><i id="floodFill"></i></span>
     </div>
     <div class="card demo-card" id="featureDemo">
       <div class="demo-head">
@@ -3278,6 +3400,17 @@ label:hover input[type="checkbox"]:not(:checked):not(:disabled)+.tick{background
         </div>
       </div>
       <div class="fold sub-fold">
+        <h3 class="fold-h" onclick="foldToggle(this)"><span class="lbl"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>登录设备</span><svg class="arrow" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></h3>
+        <div class="fold-b">
+          <div class="dev-head">
+            <div class="dev-hint">当前账号在 Telegram 上的活跃登录（手机、网页、别的脚本都在这）。<br>踢掉后对方需要重新登录，能解决「会话总被顶掉」。</div>
+            <button class="uiv-refresh" onclick="loadDevices(true)" aria-label="刷新设备列表"><svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-3-6.7M21 3v6h-6"/></svg></button>
+          </div>
+          <div id="devList" class="dev-list"><div class="dev-empty">展开后自动读取…</div></div>
+          <div class="hint">「本面板」那一条不能踢；踢掉别的设备后如果 Telegram 提示新登录，说明有脚本正在反复登录。</div>
+        </div>
+      </div>
+      <div class="fold sub-fold">
         <h3 class="fold-h" onclick="foldToggle(this)"><span class="lbl"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M15.5 8.5l-2 5-5 2 2-5z"/></svg>使用引导</span><svg class="arrow" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></h3>
         <div class="fold-b">
         <button class="ghost" onclick="restartTour()">重新认识</button>
@@ -3293,14 +3426,23 @@ label:hover input[type="checkbox"]:not(:checked):not(:disabled)+.tick{background
             <div><label>Telegram Bot Token</label><input type="text" id="sBt" placeholder="123456:ABC..."></div>
             <div><label>接收 Chat ID</label><input type="text" id="sBc" placeholder="123456789"></div>
           </div>
-          <label style="display:flex;align-items:center;gap:8px;margin-top:12px"><input type="checkbox" id="sNok" style="width:auto"> 成功时推送</label>
-          <label style="display:flex;align-items:center;gap:8px;margin-top:6px"><input type="checkbox" id="sNof" style="width:auto"> 失败时推送</label>
+          <div class="uiv-switches">
+            <div class="uiv-row"><div class="uiv-copy"><b>成功时推送</b><small>单条成功即时提醒</small></div><button type="button" class="uiv-sw" id="sNok" role="switch" aria-checked="false" onclick="uivToggle(this)"></button></div>
+            <div class="uiv-row"><div class="uiv-copy"><b>失败时推送</b><small>失败立即提醒，不受汇总影响</small></div><button type="button" class="uiv-sw" id="sNof" role="switch" aria-checked="false" onclick="uivToggle(this)"></button></div>
+            <div class="uiv-row"><div class="uiv-copy"><b>每日汇总</b><small>成功只计数，到点汇总推一条</small></div><button type="button" class="uiv-sw" id="sDigest" role="switch" aria-checked="false" onclick="uivToggle(this)"></button></div>
+            <div class="uiv-row"><div class="uiv-copy"><b>静默时段</b><small>这段时间不推自动化通知</small></div><button type="button" class="uiv-sw" id="sQuiet" role="switch" aria-checked="false" onclick="uivToggle(this)"></button></div>
+          </div>
+          <div class="flex" style="margin-top:10px">
+            <div><label>汇总时间</label><input type="time" id="sDigestTime" value="22:00"></div>
+            <div><label>静默开始</label><input type="time" id="sQuietStart" value="23:30"></div>
+            <div><label>静默结束</label><input type="time" id="sQuietEnd" value="07:30"></div>
+          </div>
           <button class="btn" style="margin-top:14px" onclick="saveSettings()">保存设置</button>
-          <div class="hint">配置任一(Bark 或 TG Bot)即可;签到成功/失败、抢注命中、自定义任务结束时按开关推送</div>
+          <div class="hint">配置任一(Bark 或 TG Bot)即可;签到成功/失败、抢注命中、自定义任务结束时按开关推送。汇总与静默默认关闭，开启后才改变推送节奏。任务自己配了通知策略的（如观看保号的成功/失败都通知）按任务设置照常推，抢注命中、会话失效这类任务内直发通知也不受静默和汇总影响。</div>
         </div>
       </div>
       <div class="fold sub-fold">
-        <h3 class="fold-h" onclick="foldToggle(this)"><span class="lbl"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>时区 / 服务器时间</span><svg class="arrow" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></h3>
+        <h3 class="fold-h" onclick="foldToggle(this)"><span class="lbl"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>时区设置</span><svg class="arrow" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></h3>
         <div class="fold-b">
           <label>时区</label>
           <select id="sTz"></select>
@@ -3323,6 +3465,97 @@ label:hover input[type="checkbox"]:not(:checked):not(:disabled)+.tick{background
       </div>
       </div>
     </div>
+      <div class="card fold" id="proxyCard">
+      <h3 class="fold-h" onclick="foldToggle(this);loadProxy();loadProxyPro();loadProxySubs()"><span class="lbl"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3c2.6 2.4 4 5.6 4 9s-1.4 6.6-4 9c-2.6-2.4-4-5.6-4-9s1.4-6.6 4-9"/></svg>出口IP设置</span><svg class="arrow" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></h3>
+        <div class="fold-b">
+          <div class="pxy-now"><span>当前出口</span><b id="pxyNow">-</b></div>
+          <div id="pxyList" class="pxy-list"><div class="dev-empty">展开后自动读取…</div></div>
+          <button class="ghost" type="button" id="pxyAddToggle" style="margin-top:12px;width:100%" onclick="toggleProxyAdd()">＋ 添加节点</button>
+          <div class="pxy-add hidden" id="pxyAddBox">
+            <div class="flex">
+              <div><label for="pAddName">备注名</label><input type="text" id="pAddName" placeholder="香港 SOCKS5" maxlength="40"></div>
+              <div><label for="pAddType">类型</label><select id="pAddType"><option value="socks5">SOCKS5</option><option value="socks4">SOCKS4</option><option value="http">HTTP</option></select></div>
+            </div>
+            <div class="flex">
+              <div><label for="pAddHost">地址</label><input type="text" id="pAddHost" placeholder="1.2.3.4 或 域名" maxlength="120"></div>
+              <div><label for="pAddPort">端口</label><input type="text" id="pAddPort" inputmode="numeric" placeholder="1080" maxlength="5"></div>
+            </div>
+            <div class="flex">
+              <div><label for="pAddUser">用户名(选填)</label><input type="text" id="pAddUser" maxlength="80"></div>
+              <div><label for="pAddPass">密码(选填)</label><input type="password" id="pAddPass" autocomplete="new-password" maxlength="200"></div>
+            </div>
+            <div class="flex" style="gap:8px;margin-top:10px">
+              <button class="btn" type="button" style="flex:1" onclick="addProxyNode()">添加节点</button>
+              <button class="ghost" type="button" onclick="toggleProxyAdd(false)">取消</button>
+            </div>
+          </div>
+          <div class="pxy-pro">
+            <div class="pxy-pro-head"><b>Pro 节点 · 由内核转本地 SOCKS5</b><span class="pxy-kstate" id="proKState">检测中…</span></div>
+            <div class="fold sub-fold" id="proFoldKernel">
+              <h3 class="fold-h" onclick="foldToggle(this)"><span class="lbl"><svg viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2"/><path d="M10 2v3M14 2v3M10 19v3M14 19v3M2 10h3M2 14h3M19 10h3M19 14h3"/></svg>内核</span><span class="cnt" id="proKernelBadge">未安装</span><svg class="arrow" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></h3>
+              <div class="fold-b">
+                <div class="pxy-why">Telegram 只认 SOCKS5 / HTTP，不会解析 VLESS、VMess、Trojan、SS 这类节点链接。所以用这类节点必须在本机放一个内核，把它转成本地 <code>127.0.0.1</code> 的 SOCKS5。内核只监听本机高位端口、不接管系统路由、不改网关，<b>只作用于本项目的 Telegram 连接，不影响这台 VPS 自己的出口 IP 和别的服务</b>。</div>
+                <div class="pxy-kernels" id="proKernels"></div>
+                <div class="flex" style="gap:8px;margin-top:8px;flex-wrap:wrap">
+                  <button class="btn" type="button" id="proInstall" onclick="installProKernel()">安装所选内核</button>
+                  <button class="ghost" type="button" onclick="reloadProKernel()">重启内核</button>
+                </div>
+                <div class="hint" id="proKernelInfo">还没装内核，装完就能加节点；具体吃哪些协议看上方两张内核卡。</div>
+              </div>
+            </div>
+            <div class="fold sub-fold" id="proFoldNodes">
+              <h3 class="fold-h" onclick="foldToggle(this)"><span class="lbl"><svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h10"/></svg>本地节点</span><span class="cnt" id="proNodeBadge">0 个</span><svg class="arrow" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></h3>
+              <div class="fold-b">
+                <div id="proList" class="pxy-list"></div>
+                <div class="hint" id="proPorts"></div>
+              </div>
+            </div>
+            <div class="fold sub-fold" id="proFoldAccounts">
+              <h3 class="fold-h" onclick="foldToggle(this)"><span class="lbl"><svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.2"/><path d="M3 20c0-3.3 2.7-6 6-6s6 2.7 6 6"/><path d="M17 5v6M20 8h-6"/></svg>按账号分配</span><span class="cnt" id="perAcctBadge">已关闭</span><svg class="arrow" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></h3>
+              <div class="fold-b">
+                <div class="pxy-acct-top">
+                  <div class="pxy-main"><div class="pxy-name">每个账号走自己的出口</div><div class="pxy-addr" id="perAcctDesc">关闭时所有账号沿用上面的全局出口。</div></div>
+                  <div class="switch" id="swPerAccount" role="switch" aria-checked="false" onclick="togglePerAccount()"></div>
+                </div>
+                <div id="perAcctList" class="pxy-list" style="margin-top:10px"></div>
+                <div class="hint" id="perAcctHint">打开后可以为每个账号指定不同的节点；多个账号也可以选同一个。关掉开关只是停用，已选的分配会保留。</div>
+              </div>
+            </div>
+            <div class="fold sub-fold" id="proFoldAdd">
+              <h3 class="fold-h" onclick="foldToggle(this)"><span class="lbl"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>添加 Pro 节点</span><svg class="arrow" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></h3>
+              <div class="fold-b">
+                <div class="pxy-add" style="border-top:none;padding-top:2px">
+                  <div class="flex">
+                    <div><label for="pProName">备注名</label><input type="text" id="pProName" placeholder="日本 VLESS" maxlength="40"></div>
+                  </div>
+                  <label for="pProLink">节点链接</label>
+                  <input type="text" id="pProLink" placeholder="vless:// / vmess:// / trojan:// / ss:// / hysteria2:// / tuic://" spellcheck="false">
+                  <button class="btn" type="button" style="margin-top:10px" onclick="addProNode()">添加 Pro 节点</button>
+                </div>
+              </div>
+            </div>
+            <div class="fold sub-fold" id="proFoldSubs">
+              <h3 class="fold-h" onclick="foldToggle(this)"><span class="lbl"><svg viewBox="0 0 24 24"><path d="M4 11a9 9 0 0 1 9 9M4 4a16 16 0 0 1 16 16"/><circle cx="5" cy="19" r="1.6"/></svg>机场订阅</span><span class="cnt" id="subCount">0 个</span><svg class="arrow" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></h3>
+              <div class="fold-b">
+                <div class="hint">存订阅链接，拉取后只得到「候选节点」列表：不占端口、不进内核配置。只有你点「加入」的那一个才会分配本地端口、变成可用出口。部分机场按 UA 做白名单，拉不动就换一个 UA 再拉。</div>
+                <div id="subList" class="pxy-list" style="margin-top:10px"></div>
+                <div id="subCandidates"></div>
+                <div class="pxy-add">
+                  <div class="pxy-submeta">
+                    <div><label for="pSubName">备注名</label><input type="text" id="pSubName" placeholder="机场 A" maxlength="40"></div>
+                    <div><label for="pSubUa">拉取 UA</label><select id="pSubUa"></select></div>
+                  </div>
+                  <label for="pSubUrl">订阅链接</label>
+                  <input type="text" id="pSubUrl" placeholder="https://example.com/api/v1/client/subscribe?token=…" spellcheck="false">
+                  <input type="text" id="pSubUaCustom" placeholder="自定义 UA（UA 选「自定义」时生效）" class="hidden" spellcheck="false">
+                  <button class="btn" type="button" style="margin-top:10px" onclick="addProxySub()">保存订阅</button>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="hint">节点保存在服务器上，所有账号共用一个出口。「本机 IP」= VPS 直接出口，不挂代理，和升级前一样。<br>换出口后要在账号页重新连接（或重启服务）才对 Telegram 生效；手机建议挂同一个节点，免得两处 IP 差太远被风控。</div>
+        </div>
+      </div>
     <div class="card fold" id="configIoCard">
       <h3 class="fold-h" onclick="foldToggle(this)"><span class="lbl"><svg viewBox="0 0 24 24"><path d="M7 4v14m0 0-3-3m3 3 3-3"/><path d="M17 20V6m0 0-3 3m3-3 3 3"/></svg>导入与导出</span><svg class="arrow" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></h3>
       <div class="fold-b">
@@ -9679,12 +9912,57 @@ $('#waterAiSkillProviders').addEventListener('click',e=>{const b=e.target.closes
 for(const [suffix] of AI_FLOCK_LIMIT_SPECS)$('#waterAiJob'+suffix).addEventListener('input',renderWaterAIBudgetStatus);
 
 // ---------- 状态 ----------
+function uivToggle(el){
+  if(!el)return;
+  const on=!el.classList.contains('on');
+  el.classList.toggle('on',on);
+  el.setAttribute('aria-checked',on?'true':'false');
+}
+function uivSet(el,on){
+  if(!el)return;
+  el.classList.toggle('on',!!on);
+  el.setAttribute('aria-checked',on?'true':'false');
+}
+let floodState=null;
+function fmtClock(sec){
+  sec=Math.max(0,Math.floor(sec||0));
+  const h=Math.floor(sec/3600),m=Math.floor(sec%3600/60),ss=sec%60;
+  return (h?h+':':'')+String(m).padStart(2,'0')+':'+String(ss).padStart(2,'0');
+}
+function paintFlood(){
+  const bar=$('#floodBar'); if(!bar)return;
+  const fl=floodState;
+  if(!fl||!fl.active){
+    if(!bar.classList.contains('hidden')){
+      bar.classList.add('done');
+      setTimeout(()=>{if(!floodState||!floodState.active)bar.classList.add('hidden')},600);
+    }
+    return;
+  }
+  bar.classList.remove('hidden','done');
+  const total=Math.max(1,fl.seconds||fl.remaining||1);
+  const rem=Math.max(0,fl.remaining||0);
+  $('#floodLabel').textContent='账号发送冷却 · '+(fl.label||'TG 限流');
+  $('#floodTime').textContent='剩余 '+fmtClock(rem);
+  $('#floodFill').style.width=Math.min(100,Math.max(0,100*(1-rem/total)))+'%';
+}
+function renderFlood(fl){
+  floodState=fl&&fl.active?{...fl}:null;
+  paintFlood();
+}
+setInterval(()=>{
+  if(!floodState||!floodState.active)return;
+  floodState.remaining=Math.max(0,(floodState.remaining||0)-1);
+  if(floodState.remaining<=0)floodState.active=false;
+  paintFlood();
+},1000);
 async function loadState(){
   const c=accountContext();
   try{
     const next=await api('/api/state',{_account:c});if(!isCurrentAccount(c))return;state=next;
     const on=state.logged_in&&state.running;
     $('#dotHead').classList.toggle('on',on);
+    renderFlood(state.flood);
     if(state.logged_in){
       $('#ovName').textContent=state.tg.me.name;
       $('#ovUser').textContent='@'+(state.tg.me.username||state.tg.me.phone||'--');
@@ -9947,8 +10225,13 @@ async function loadSettings(){
     $('#sBark').value=s.notify_bark||'';
     $('#sBt').value=s.notify_bt||'';
     $('#sBc').value=s.notify_bc||'';
-    $('#sNok').checked=s.notify_on_success==='1';
-    $('#sNof').checked=s.notify_on_fail==='1';
+    uivSet($('#sNok'),s.notify_on_success==='1');
+    uivSet($('#sNof'),s.notify_on_fail==='1');
+    uivSet($('#sDigest'),s.notify_digest==='1');
+    uivSet($('#sQuiet'),s.notify_quiet==='1');
+    if($('#sDigestTime'))$('#sDigestTime').value=s.notify_digest_time||'22:00';
+    if($('#sQuietStart'))$('#sQuietStart').value=s.notify_quiet_start||'23:30';
+    if($('#sQuietEnd'))$('#sQuietEnd').value=s.notify_quiet_end||'07:30';
     $('#sAiOn').checked=s.ai_enabled==='1';
     $('#sOcrOn').checked=s.ocr_enabled!=='0';
     $('#sFl').checked=s.flock_enabled==='1';
@@ -9959,7 +10242,7 @@ async function loadSettings(){
     if(s.theme_color)applyThemeColor(s.theme_color,false);
     if(s.ui_component&&!localStorage.getItem('tgp_component'))applyComponent(s.ui_component,false);
     renderThemeColor();
-    loadTz();loadSessions();loadAIProviders();loadWaterAIJobs();loadFlockActive();loadFlockSkill();loadKnowledge();loadAIUsage();loadAutoBackup();loadOwnerAISettings();
+    loadTz();loadSessions();loadDevices();loadProxy();loadProxyPro();loadProxySubs();loadAIProviders();loadWaterAIJobs();loadFlockActive();loadFlockSkill();loadKnowledge();loadAIUsage();loadAutoBackup();loadOwnerAISettings();
   }catch(e){}
 }
 async function saveSettings(){
@@ -9975,8 +10258,13 @@ async function saveSettings(){
       notify_bark:$('#sBark').value.trim(),
       notify_bt:$('#sBt').value.trim(),
       notify_bc:$('#sBc').value.trim(),
-      notify_on_success:$('#sNok').checked?'1':'0',
-      notify_on_fail:$('#sNof').checked?'1':'0',
+      notify_on_success:$('#sNok').classList.contains('on')?'1':'0',
+      notify_on_fail:$('#sNof').classList.contains('on')?'1':'0',
+      notify_digest:$('#sDigest').classList.contains('on')?'1':'0',
+      notify_digest_time:($('#sDigestTime').value||'22:00').slice(0,5),
+      notify_quiet:$('#sQuiet').classList.contains('on')?'1':'0',
+      notify_quiet_start:($('#sQuietStart').value||'23:30').slice(0,5),
+      notify_quiet_end:($('#sQuietEnd').value||'07:30').slice(0,5),
       ai_enabled:$('#sAiOn').checked?'1':'0',
       ocr_enabled:$('#sOcrOn').checked?'1':'0',
       flock_enabled:$('#sFl').checked?'1':'0',
@@ -10221,6 +10509,492 @@ async function logoutAll(){
   if(!await pcConfirm({title:'退出所有设备？',desc:'包括当前这台，退出后需要重新输入面板密码。',okText:'全部退出',danger:true}))return;
   try{await api('/api/panel/logout-all',{method:'POST'});toast('已退出全部设备');showAuthLanding()}
   catch(e){toast(e.message,1)}
+}
+function fmtAgo(ts){
+  if(!ts)return '未知';
+  const diff=Math.max(0,Math.floor(Date.now()/1000-ts));
+  if(diff<60)return '刚刚';
+  if(diff<3600)return Math.floor(diff/60)+' 分钟前';
+  if(diff<86400)return Math.floor(diff/3600)+' 小时前';
+  return Math.floor(diff/86400)+' 天前';
+}
+/* 设备图标：lucide 线性图标（内联 SVG，跟随 --acc，不用 emoji） */
+const DEV_ICONS={
+  phone:'<rect x="5" y="2" width="14" height="20" rx="2.5"/><path d="M11 18.5h2"/>',
+  desktop:'<rect x="2" y="3.5" width="20" height="13.5" rx="2.5"/><path d="M8 21h8M12 17v4"/>',
+  browser:'<circle cx="12" cy="12" r="9.5"/><circle cx="12" cy="12" r="3.8"/><path d="M21.2 8.2H12M4.1 6.3l4.5 7.8M10.7 21.8l4.5-7.8"/>',
+  server:'<rect x="2.5" y="3" width="19" height="7" rx="2"/><rect x="2.5" y="14" width="19" height="7" rx="2"/><path d="M6.5 6.5h.01M6.5 17.5h.01"/>',
+  panel:'<rect x="3" y="3" width="7.5" height="9" rx="1.6"/><rect x="14" y="3" width="7" height="5.5" rx="1.6"/><rect x="14" y="11.5" width="7" height="9.5" rx="1.6"/><rect x="3" y="15" width="7.5" height="6" rx="1.6"/>',
+  radio:'<circle cx="12" cy="12" r="2"/><path d="M7.8 16.2a6 6 0 0 1 0-8.4M16.2 7.8a6 6 0 0 1 0 8.4M4.9 19.1a10 10 0 0 1 0-14.2M19.1 4.9a10 10 0 0 1 0 14.2"/>'
+};
+function deviceIcon(row){
+  row=row||{};
+  const name=String(row.device||'').toLowerCase();
+  const plat=String(row.platform||'').toLowerCase();
+  const sys=String(row.system||'').toLowerCase();
+  const app=String(row.app||'').toLowerCase();
+  const all=[name,plat,sys,app].join(' ');
+  let key;
+  if(row.current)key='panel';                                   // 本面板：独立图标强调
+  else if(/chrome|firefox|safari|edge|brave|opera|widget|browser/.test(all))key='browser';
+  else if(/worker|cloudflare|python|script|server|vps/.test(all))key='server';
+  else if(/windows|macos|mac os|os x|linux|desktop|ubuntu|fedora|thinkpad|\bpc\b| pc |^pc/.test(all))key='desktop';
+  else if(/iphone|ipad|ios|android|vivo|iqoo|pixel|xiaomi|redmi|huawei|honor|oppo|oneplus|galaxy/.test(all))key='phone';
+  else if(/web|makka/.test(all))key='browser';
+  else key='radio';
+  return '<svg viewBox="0 0 24 24" aria-hidden="true">'+DEV_ICONS[key]+'</svg>';
+}
+let proxyNodes=[], proxyActiveId='';
+function proxyNodeIcon(type){
+  const t=String(type||'').toLowerCase();
+  if(t==='vless'||t==='vmess')return '<svg viewBox="0 0 24 24"><path d="M12 2 3 7v10l9 5 9-5V7z"/><path d="M12 22V12M3 7l9 5 9-5"/></svg>';
+  if(t==='trojan')return '<svg viewBox="0 0 24 24"><path d="M12 3 4 6v6c0 5 3.4 8.4 8 9 4.6-.6 8-4 8-9V6z"/><path d="M9.5 11.5 11.5 14l3.5-4.5"/></svg>';
+  if(t==='ss')return '<svg viewBox="0 0 24 24"><path d="M4 9h16M4 15h16"/><path d="M8 5v4M16 15v4"/></svg>';
+  if(t==='hysteria'||t==='hysteria2')return '<svg viewBox="0 0 24 24"><path d="M4 18V8m5 10V5m5 13v-7m5 7V9"/></svg>';
+  if(t==='tuic')return '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8 12h8M12 8v8"/></svg>';
+  if(t==='http')return '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.6 2.4 4 5.6 4 9s-1.4 6.6-4 9c-2.6-2.4-4-5.6-4-9s1.4-6.6 4-9"/></svg>';
+  return '<svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.01M7 17.5h.01"/></svg>';
+}
+let proxyPayload=null;
+function perAccountOptions(d){
+  const opts=[{id:'',label:'跟随全局 · '+(d.active_label||'本机 IP')}];
+  for(const n of (d.nodes||[]))opts.push({id:n.id,label:(n.name||n.host)+' · '+n.host+':'+n.port});
+  for(const n of (d.pro_nodes||[]))opts.push({id:n.id,label:n.name+' · 127.0.0.1:'+n.port});
+  return opts;
+}
+function renderPerAccount(d){
+  proxyPayload=d;
+  const on=!!d.per_account;
+  const sw=$('#swPerAccount');
+  if(sw){sw.classList.toggle('on',on);sw.setAttribute('aria-checked',on?'true':'false')}
+  const badge=$('#perAcctBadge'); if(badge)badge.textContent=on?'已开启':'已关闭';
+  const desc=$('#perAcctDesc');
+  if(desc)desc.textContent=on?'每个账号按下面的分配走；没选的账号沿用全局出口。':'关闭时所有账号沿用上面的全局出口，已选的分配保留但不生效。';
+  const box=$('#perAcctList'); if(!box)return;
+  box.replaceChildren();
+  const opts=perAccountOptions(d), rows=d.accounts||[];
+  for(const r of rows){
+    const row=document.createElement('div');
+    row.className='pxy-acct-row'+(on?'':' off');
+    row.innerHTML='<div class="pxy-main"><div class="pxy-name">'+esc(r.label||r.id)+(r.logged_in?'':' <em>未登录</em>')+'</div><div class="pxy-addr">'+(r.node_id?'已分配':'跟随全局')+'</div></div>';
+    const sel=document.createElement('select');
+    for(const o of opts){const el=document.createElement('option');el.value=o.id;el.textContent=o.label;sel.appendChild(el)}
+    sel.value=r.node_id||'';
+    sel.disabled=!on;
+    sel.onchange=()=>{const list=[];box.querySelectorAll('select').forEach((el,i)=>{list.push({id:rows[i].id,node_id:el.value})});savePerAccount(on,list)};
+    row.appendChild(sel);
+    const addr=row.querySelector('.pxy-addr');
+    sel.addEventListener('change',()=>{if(addr)addr.textContent=sel.value?'已分配':'跟随全局'});
+    box.appendChild(row);
+  }
+  if(!rows.length){
+    const tip=document.createElement('div'); tip.className='hint'; tip.textContent='还没有其它账号；登录多个账号后这里才会出现分配项。';
+    box.appendChild(tip);
+  }
+}
+async function savePerAccount(enabled,list){
+  try{
+    const d=await api('/api/proxy/per_account',{method:'POST',body:JSON.stringify({enabled:!!enabled,accounts:list||[]})});
+    renderPerAccount(d); proxyNodes=d.nodes||[]; proxyActiveId=d.active||'';
+    toast(enabled?'已开启：账号按分配走各自出口':'已关闭：全部账号跟随全局出口');
+  }catch(e){toast(e&&e.message?e.message:'保存失败',1)}
+}
+function togglePerAccount(){
+  const on=!(proxyPayload&&proxyPayload.per_account);
+  const list=[]; const box=$('#perAcctList');
+  const rows=(proxyPayload&&proxyPayload.accounts)||[];
+  if(box)box.querySelectorAll('select').forEach((el,i)=>{if(rows[i])list.push({id:rows[i].id,node_id:el.value})});
+  else rows.forEach(r=>list.push({id:r.id,node_id:r.node_id||''}));
+  savePerAccount(on,list);
+}
+async function loadProxy(){
+  const box=$('#pxyList'); if(!box)return;
+  try{
+    const d=await api('/api/proxy');
+    proxyNodes=d.nodes||[]; proxyActiveId=d.active||'';
+    renderPerAccount(d);
+    $('#pxyNow').textContent=d.active_label||'本机 IP（VPS 直连）';
+    box.replaceChildren();
+    const mk=(id,name,addr,type)=>{
+      const row=document.createElement('div');
+      row.className='pxy-row'+(id===proxyActiveId?' on':'');
+      row.innerHTML='<div class="pxy-ico">'+proxyNodeIcon(type)+'</div>'+
+        '<div class="pxy-main"><div class="pxy-name">'+esc(name)+(id===proxyActiveId?'<em>当前</em>':'')+'</div><div class="pxy-addr">'+esc(addr)+'</div></div>';
+      const ops=document.createElement('div'); ops.className='pxy-ops';
+      const t=document.createElement('button'); t.type='button'; t.textContent='测速';
+      t.onclick=(ev)=>{ev.stopPropagation();testProxyNode(id)};
+      ops.appendChild(t);
+      if(id){
+        const del=document.createElement('button'); del.type='button'; del.className='pxy-del'; del.textContent='删除';
+        del.onclick=(ev)=>{ev.stopPropagation();delProxyNode(id)};
+        ops.appendChild(del);
+      }
+      row.appendChild(ops);
+      row.onclick=()=>setProxyActive(id);
+      return row;
+    };
+    box.appendChild(mk('','本机 IP（VPS 直连）','不挂代理，用服务器的真实出口','local'));
+    for(const n of proxyNodes){
+      const addr=n.type+'://'+n.host+':'+n.port+(n.user?' · 认证 '+n.user:'');
+      box.appendChild(mk(n.id,n.name||n.host,addr,n.type));
+    }
+    if(!proxyNodes.length){
+      const tip=document.createElement('div'); tip.className='hint'; tip.textContent='还没有节点，点下面「添加节点」填一个 SOCKS5。';
+      box.appendChild(tip);
+    }
+  }catch(e){ box.innerHTML='<div class="dev-empty">'+esc(e&&e.message?e.message:'读取失败')+'</div>'; }
+}
+async function setProxyActive(id){
+  try{
+    const d=await api('/api/proxy/active',{method:'POST',body:JSON.stringify({id:id||''})});
+    proxyActiveId=d.active||''; $('#pxyNow').textContent=d.label||'-';
+    loadProxy(); toast(id?'出口已切换到 '+d.label:'出口已切回本机 IP');
+  }catch(e){toast(e&&e.message?e.message:'切换失败',1)}
+}
+async function testProxyNode(id){
+  toast('测出口中…');
+  try{
+    const d=await api('/api/proxy/test',{method:'POST',body:JSON.stringify({id:id||''})});
+    toast('出口 '+d.ip+' · '+d.ms+'ms');
+  }catch(e){toast(e&&e.message?e.message:'测试失败',1)}
+}
+async function saveProxyNodes(list,okMsg){
+  try{
+    await api('/api/proxy/nodes',{method:'POST',body:JSON.stringify({nodes:list})});
+    if(okMsg)toast(okMsg);
+    loadProxy();
+  }catch(e){toast(e&&e.message?e.message:'保存失败',1)}
+}
+function toggleProxyAdd(force){
+  const box=$('#pxyAddBox'), btn=$('#pxyAddToggle');
+  if(!box)return;
+  const open=typeof force==='boolean'?force:box.classList.contains('hidden');
+  box.classList.toggle('hidden',!open);
+  if(btn)btn.textContent=open?'收起填写框':'＋ 添加节点';
+  if(open){const first=$('#pAddName'); if(first&&window.matchMedia&&window.matchMedia('(pointer:fine)').matches)first.focus()}
+}
+function addProxyNode(){
+  const name=($('#pAddName').value||'').trim();
+  const host=($('#pAddHost').value||'').trim();
+  const port=($('#pAddPort').value||'').trim();
+  if(!host)return toast('先填节点地址',1);
+  if(!/^[0-9]{1,5}$/.test(port))return toast('端口要填数字',1);
+  const node={id:'',name:name||host,type:$('#pAddType').value,host:host,port:+port,
+    user:($('#pAddUser').value||'').trim(),pass:$('#pAddPass').value||''};
+  const list=proxyNodes.map(n=>({id:n.id,name:n.name,type:n.type,host:n.host,port:n.port,user:n.user,pass:''}));
+  list.push(node);
+  api('/api/proxy/nodes',{method:'POST',body:JSON.stringify({nodes:list})}).then(()=>{
+    ['pAddName','pAddHost','pAddPort','pAddUser','pAddPass'].forEach(k=>{const el=$('#'+k);if(el)el.value=''});
+    toggleProxyAdd(false); toast('节点已添加'); loadProxy();
+  }).catch(e=>toast(e&&e.message?e.message:'添加失败',1));
+}
+function delProxyNode(id){
+  if(!window.confirm('删除这个出口节点？'))return;
+  const list=proxyNodes.filter(n=>n.id!==id).map(n=>({id:n.id,name:n.name,type:n.type,host:n.host,port:n.port,user:n.user,pass:''}));
+  saveProxyNodes(list,'节点已删除');
+}
+let proState=null;
+function proKernelCard(flavor,meta,kernel){
+  const on=kernel.flavor===flavor;
+  const det=(kernel.detected||{})[flavor];
+  const titles=kernel.titles||{};
+  const protos=((kernel.matrix||{})[flavor]||[]).map(p=>'<span class="pxy-tag ok">'+esc((titles[p]||p).toUpperCase())+'</span>').join('');
+  const card=document.createElement('div');
+  card.className='pxy-kcard'+(on?' on':'');
+  card.innerHTML='<h4>'+esc(meta.title)+(det?'<em>已装 '+(det.version||'?')+'</em>':'<em>未安装</em>')+'</h4>'+
+    '<p class="pxy-protos"><b>协议</b>'+protos+'</p>'+
+    '<p><b>适合</b>'+esc(meta.pros)+'</p>'+
+    '<p><b>代价</b>'+esc(meta.cons)+'</p>'+
+    '<p><b>占用</b>'+esc(meta.size)+'</p>';
+  card.onclick=()=>selectProKernel(flavor);
+  return card;
+}
+function renderPro(){
+  const data=proState; if(!data)return;
+  const st=data.runtime||{}, kernel=data.kernel||{}, meta=kernel.meta||{};
+  const badge=$('#proKState');
+  if(badge){
+    badge.textContent=st.running?('内核运行中 · '+(st.flavor||'')+' · PID '+(st.pid||'-')):'内核未运行';
+    badge.className='pxy-kstate'+(st.running?' on':'');
+  }
+  const kBadge=$('#proKernelBadge');
+  if(kBadge)kBadge.textContent=(kernel.installed?(kernel.version||'已装'):'未安装')+(st.running?' · 运行中':'');
+  const nBadge=$('#proNodeBadge');
+  if(nBadge)nBadge.textContent=(data.nodes||[]).length+' 个';
+  const box=$('#proKernels');
+  if(box){
+    box.replaceChildren();
+    ['xray','sing-box'].forEach(f=>{ if(meta[f]) box.appendChild(proKernelCard(f,meta[f],kernel)); });
+  }
+  const info=$('#proKernelInfo');
+  if(info){
+    const det=kernel.detected||{};
+    const parts=[];
+    if(kernel.installed)parts.push('已检测到 '+esc(meta[kernel.flavor]?meta[kernel.flavor].title:kernel.flavor)+' '+(kernel.version||'')+'（'+(kernel.source==='system'?'系统已装，直接复用':'项目目录')+'）');
+    else parts.push('本机没有 '+(meta[kernel.flavor]?meta[kernel.flavor].title:kernel.flavor)+'，点上面按钮才会下载安装（官方 release，装到项目自己的 relay 目录）。');
+    const others=Object.keys(det).filter(f=>f!==kernel.flavor);
+    if(others.length)parts.push('另外发现：'+others.map(f=>f+' '+(det[f].version||'')).join('、'));
+    if(st.error)parts.push('错误：'+st.error);
+    info.innerHTML=parts.join('<br>');
+  }
+  const list=$('#proList');
+  if(list){
+    list.replaceChildren();
+    const nodes=data.nodes||[];
+    for(const n of nodes){
+      const row=document.createElement('div');
+      const active=(data.active||'')==='pro:'+n.id;
+      row.className='pxy-row'+(active?' on':'');
+      row.innerHTML='<div class="pxy-ico">'+proxyNodeIcon(n.protocol)+'</div>'+
+        '<div class="pxy-main"><div class="pxy-name">'+esc(n.name)+(active?'<em>当前</em>':'')+'</div>'+
+        '<div class="pxy-addr">'+esc(n.protocol.toUpperCase())+' · '+esc(n.remote)+(n.params?' · '+esc(n.params):'')+'</div>'+
+        '<div class="pxy-addr">本地 127.0.0.1:'+(n.local_port||'-')+'</div></div>';
+      const ops=document.createElement('div'); ops.className='pxy-ops';
+      const t=document.createElement('button'); t.type='button'; t.textContent='测速';
+      t.onclick=(ev)=>{ev.stopPropagation();testProNode(n.id)};
+      const del=document.createElement('button'); del.type='button'; del.className='pxy-del'; del.textContent='删除';
+      del.onclick=(ev)=>{ev.stopPropagation();delProNode(n.id)};
+      ops.append(t,del); row.appendChild(ops);
+      row.onclick=()=>setProxyActive('pro:'+n.id);
+      list.appendChild(row);
+    }
+    if(!nodes.length){
+      const tip=document.createElement('div'); tip.className='hint'; tip.textContent='还没有 Pro 节点；装上内核后粘 vless / vmess / trojan / ss 等链接就能加。';
+      list.appendChild(tip);
+    }
+  }
+  const ports=$('#proPorts');
+  if(ports){
+    const rows=(data.ports||[]).filter(p=>p.port);
+    ports.innerHTML=rows.length?('本机已占用端口：'+rows.map(p=>'<b>'+p.port+'</b>（'+esc(p.name)+'）').join('、')+'<br>这些端口只绑 127.0.0.1，外部连不到；换节点会自动重新分配。'):'还没有占用任何本机端口。';
+  }
+  const btn=$('#proInstall');
+  if(btn)btn.textContent=kernel.installed?'更新到最新版':'安装所选内核';
+}
+let proxySubs=[], subPresets=[], subCandidates=[], subSource='';
+async function loadProxySubs(){
+  try{
+    const d=await api('/api/proxy/subs');
+    proxySubs=d.subs||[]; subPresets=d.presets||[];
+    const sel=$('#pSubUa');
+    if(sel){
+      const keep=sel.value;
+      sel.replaceChildren();
+      for(const p of subPresets){const o=document.createElement('option');o.value=p.key;o.textContent=p.label+'（'+p.ua+'）';sel.appendChild(o);}
+      const c=document.createElement('option');c.value='custom';c.textContent='自定义 UA';sel.appendChild(c);
+      if(keep)sel.value=keep;
+      sel.onchange=()=>{const box=$('#pSubUaCustom');if(box)box.classList.toggle('hidden',sel.value!=='custom')};
+    }
+    renderSubs();
+  }catch(e){}
+}
+function renderSubs(){
+  const box=$('#subList'); if(!box)return;
+  box.replaceChildren();
+  const badge=$('#subCount'); if(badge)badge.textContent=proxySubs.length+' 个';
+  for(const sub of proxySubs){
+    const row=document.createElement('div');
+    row.className='pxy-row';
+    const uaLabel=(subPresets.find(p=>p.key===sub.ua_key)||{}).label||(sub.ua_key==='custom'?'自定义':sub.ua_key);
+    row.innerHTML='<div class="pxy-ico"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg></div>'+
+      '<div class="pxy-main"><div class="pxy-name">'+esc(sub.name)+'</div>'+
+      '<div class="pxy-addr">'+esc(sub.url_masked)+'</div>'+
+      '<div class="pxy-addr">UA '+esc(uaLabel)+'</div></div>';
+    const ops=document.createElement('div'); ops.className='pxy-ops';
+    const f=document.createElement('button'); f.type='button'; f.textContent='拉取';
+    f.onclick=(ev)=>{ev.stopPropagation();fetchSub(sub.id)};
+    const del=document.createElement('button'); del.type='button'; del.className='pxy-del'; del.textContent='删除';
+    del.onclick=(ev)=>{ev.stopPropagation();delProxySub(sub.id)};
+    ops.append(f,del); row.appendChild(ops);
+    box.appendChild(row);
+  }
+  if(!proxySubs.length){
+    const tip=document.createElement('div'); tip.className='hint'; tip.textContent='还没有订阅；填下面的链接存一个，再点「拉取」。';
+    box.appendChild(tip);
+  }
+}
+function currentFlavor(){return (proState&&proState.kernel&&proState.kernel.flavor)||'xray'}
+function candReady(n){return !!(n&&n.supported&&(n.kernels||[]).includes(currentFlavor()))}
+function kernelTitle(f){const m=(proState&&proState.kernel&&proState.kernel.meta)||{};return m[f]?m[f].title:f}
+function renderCandidates(){
+  const box=$('#subCandidates'); if(!box)return;
+  if(!subCandidates.length){box.replaceChildren();return}
+  const ok=subCandidates.filter(candReady).length;
+  box.innerHTML='<div class="pxy-pro-head" style="margin-top:12px"><b>候选节点 · '+esc(subSource||'订阅')+'</b><span class="pxy-kstate on">'+ok+' / '+subCandidates.length+' 可转 · '+esc(currentFlavor())+'</span></div>'+
+    '<div class="pxy-search"><input type="text" id="subSearch" placeholder="搜索节点名 / 地址" oninput="filterCandidates()"></div>'+
+    '<div class="pxy-cand" id="subCandList"></div>';
+  fillCandidates('');
+}
+function fillCandidates(keyword){
+  const list=$('#subCandList'); if(!list)return;
+  list.replaceChildren();
+  const kw=(keyword||'').toLowerCase();
+  const rows=subCandidates.filter(n=>!kw||((n.name||'')+' '+(n.remote||'')).toLowerCase().includes(kw));
+  for(const n of rows.slice(0,120)){
+    const row=document.createElement('div');
+    row.className='pxy-row';
+    const ready=candReady(n);
+    const other=(n.kernels||[]).find(f=>f!==currentFlavor());
+    const titles=(proState&&proState.kernel&&proState.kernel.titles)||{};
+    row.innerHTML='<div class="pxy-main"><div class="pxy-name">'+esc(n.name||'节点')+
+      '<span class="pxy-tag'+(ready?' ok':'')+'">'+esc((titles[n.protocol]||n.protocol||'').toUpperCase())+'</span></div>'+
+      '<div class="pxy-addr">'+esc(n.remote||'-')+(n.params?' · '+esc(n.params):'')+(n.note?' · '+esc(n.note):'')+'</div></div>';
+    const ops=document.createElement('div'); ops.className='pxy-ops';
+    const btn=document.createElement('button'); btn.type='button';
+    if(ready){btn.textContent='加入'; btn.onclick=()=>materializePro(n)}
+    else if(n.supported&&other){btn.textContent='需 '+kernelTitle(other); btn.onclick=()=>toast('这类节点要 '+kernelTitle(other)+' 内核：先把上方内核切成 '+kernelTitle(other)+'，装好再来加',1)}
+    else {btn.textContent='不支持'; btn.disabled=true}
+    ops.appendChild(btn); row.appendChild(ops);
+    list.appendChild(row);
+  }
+  if(!rows.length){
+    const tip=document.createElement('div'); tip.className='hint'; tip.textContent='没有匹配的节点。';
+    list.appendChild(tip);
+  }
+}
+function filterCandidates(){
+  const box=$('#subSearch');
+  fillCandidates(box?box.value:'');
+}
+async function fetchSub(id){
+  const sub=proxySubs.find(s=>s.id===id);
+  toast('拉取订阅中…');
+  try{
+    const d=await api('/api/proxy/subs/fetch',{method:'POST',body:JSON.stringify({id})});
+    subCandidates=d.nodes||[]; subSource=sub?sub.name:'订阅';
+    renderCandidates();
+    toast('拉到 '+d.total+' 个节点，当前 '+currentFlavor()+' 可转 '+subCandidates.filter(candReady).length+' 个');
+  }catch(e){toast(e&&e.message?e.message:'拉取失败',1)}
+}
+async function addProxySub(){
+  const name=($('#pSubName').value||'').trim();
+  const url=($('#pSubUrl').value||'').trim();
+  const uaKey=$('#pSubUa').value||'default';
+  const uaCustom=uaKey==='custom'?($('#pSubUaCustom').value||'').trim():'';
+  if(!url)return toast('先填订阅链接',1);
+  if(uaKey==='custom'&&!uaCustom)return toast('选了自定义 UA 就填一下内容',1);
+  const list=proxySubs.map(s=>({id:s.id,name:s.name,url:'',ua_key:s.ua_key,ua_custom:s.ua_custom}));
+  list.push({id:'',name:name||'机场订阅',url,ua_key:uaKey,ua_custom:uaCustom});
+  try{
+    await api('/api/proxy/subs',{method:'POST',body:JSON.stringify({subs:list})});
+    $('#pSubName').value='';$('#pSubUrl').value='';$('#pSubUaCustom').value='';
+    await loadProxySubs(); toast('订阅已保存');
+  }catch(e){toast(e&&e.message?e.message:'保存失败',1)}
+}
+async function delProxySub(id){
+  if(!window.confirm('删除这个订阅？'))return;
+  const list=proxySubs.filter(s=>s.id!==id).map(s=>({id:s.id,name:s.name,url:'',ua_key:s.ua_key,ua_custom:s.ua_custom}));
+  try{ await api('/api/proxy/subs',{method:'POST',body:JSON.stringify({subs:list})}); await loadProxySubs(); toast('已删除'); }
+  catch(e){toast(e&&e.message?e.message:'删除失败',1)}
+}
+async function materializePro(node){
+  if(!proState)await loadProxyPro();
+  if(!proState||!proState.kernel||!proState.kernel.installed)return toast('先装内核再加节点',1);
+  const nodes=(proState.nodes||[]).map(n=>({id:n.id,name:n.name,link:n.link||'',local_port:n.local_port||0}));
+  if(nodes.some(n=>n.name===node.name))return toast('同名节点已在列表里',1);
+  nodes.push({id:'',name:node.name||'订阅节点',link:node.link,local_port:0});
+  try{
+    proState=await api('/api/proxy/pro/nodes',{method:'POST',body:JSON.stringify({nodes})});
+    renderPro(); loadProxy(); openProFold('#proList'); toast('已加入本地节点并分配端口');
+  }catch(e){toast(e&&e.message?e.message:'加入失败',1)}
+}
+function openProFold(sel){
+  const el=document.querySelector(sel); if(!el)return;
+  const fold=el.closest('.fold'); if(fold)fold.classList.add('open');
+}
+async function loadProxyPro(){
+  try{ proState=await api('/api/proxy/pro'); renderPro(); }catch(e){}
+}
+async function selectProKernel(flavor){
+  try{ proState=await api('/api/proxy/pro/kernel',{method:'POST',body:JSON.stringify({flavor})}); renderPro(); toast('已选 '+flavor); }
+  catch(e){toast(e&&e.message?e.message:'切换失败',1)}
+}
+async function installProKernel(){
+  const kernel=proState&&proState.kernel; if(!kernel)return;
+  const title=(kernel.meta||{})[kernel.flavor]?kernel.meta[kernel.flavor].title:kernel.flavor;
+  if(!window.confirm('从官方 release 下载并安装 '+title+' 到项目自己的 relay 目录？\n不会覆盖系统里已有的 xray / 3x-ui，也不需要重启服务器。'))return;
+  const btn=$('#proInstall'); if(btn){btn.disabled=true;btn.textContent='安装中…'}
+  toast('正在下载安装 '+title+'，可能要几十秒…');
+  try{
+    proState=await api('/api/proxy/pro/install',{method:'POST',body:'{}'});
+    renderPro(); toast(title+' 装好了');
+  }catch(e){toast(e&&e.message?e.message:'安装失败',1)}
+  finally{ if(btn){btn.disabled=false} }
+}
+async function reloadProKernel(){
+  try{ proState=await api('/api/proxy/pro/nodes',{method:'POST',body:JSON.stringify({nodes:(proState&&proState.nodes||[]).map(n=>({id:n.id,name:n.name,link:n.link||'',local_port:n.local_port||0}))})}); renderPro(); toast('内核已重建配置并重启'); }
+  catch(e){toast(e&&e.message?e.message:'重启失败',1)}
+}
+async function addProNode(){
+  if(!proState)return;
+  const name=($('#pProName').value||'').trim();
+  const link=($('#pProLink').value||'').trim();
+  if(!link)return toast('先粘节点链接（vless / vmess / trojan / ss / hysteria2 / tuic）',1);
+  if(!proState.kernel||!proState.kernel.installed)return toast('先装内核再加 Pro 节点',1);
+  const nodes=(proState.nodes||[]).map(n=>({id:n.id,name:n.name,link:n.link||'',local_port:n.local_port||0}));
+  nodes.push({id:'',name:name,link:link,local_port:0});
+  try{
+    proState=await api('/api/proxy/pro/nodes',{method:'POST',body:JSON.stringify({nodes})});
+    $('#pProName').value='';$('#pProLink').value='';
+    renderPro(); loadProxy(); toast('节点已添加');
+  }catch(e){toast(e&&e.message?e.message:'添加失败',1)}
+}
+async function delProNode(id){
+  if(!proState||!window.confirm('删除这个 Pro 节点？'))return;
+  const nodes=(proState.nodes||[]).filter(n=>n.id!==id).map(n=>({id:n.id,name:n.name,link:n.link||'',local_port:n.local_port||0}));
+  try{ proState=await api('/api/proxy/pro/nodes',{method:'POST',body:JSON.stringify({nodes})}); renderPro(); loadProxy(); toast('已删除'); }
+  catch(e){toast(e&&e.message?e.message:'删除失败',1)}
+}
+async function testProNode(id){
+  toast('测出口中…');
+  try{
+    const d=await api('/api/proxy/pro/test',{method:'POST',body:JSON.stringify({id})});
+    toast('出口 '+d.ip+' · '+d.ms+'ms');
+  }catch(e){toast(e&&e.message?e.message:'测试失败',1)}
+}
+async function loadDevices(manual){
+  const box=$('#devList'); if(!box)return;
+  const c=accountContext();
+  if(manual)box.innerHTML='<div class="dev-empty">读取中…</div>';
+  try{
+    const d=await api('/api/account/devices',{_account:c});
+    if(!isCurrentAccount(c))return;
+    const rows=d.devices||[];
+    if(!rows.length){box.innerHTML='<div class="dev-empty">没有读到设备（可能刚登录或接口限流）</div>';return}
+    box.replaceChildren();
+    for(const row of rows){
+      const item=document.createElement('div');
+      item.className='dev-item'+(row.current?' self':'');
+      const bits=[row.platform,row.system,row.app].filter(Boolean).join(' · ');
+      item.innerHTML=`<div class="dev-ico">${deviceIcon(row)}</div>
+        <div class="dev-main">
+          <div class="dev-name">${esc(row.device)}${row.current?'<em>本面板</em>':''}</div>
+          <div class="dev-meta">${esc(bits||'Telegram 客户端')}</div>
+          <div class="dev-meta">${esc(row.ip||'IP 未知')}${row.country?' · '+esc(row.country):''} · 活跃 ${fmtAgo(row.active)}</div>
+        </div>`;
+      if(!row.current){
+        const btn=document.createElement('button');
+        btn.className='dev-kick';btn.type='button';btn.title='踢出这台设备';
+        btn.innerHTML='<svg viewBox="0 0 448 512"><path d="M135.2 17.7L128 32H32C14.3 32 0 46.3 0 64S14.3 96 32 96H416c17.7 0 32-14.3 32-32s-14.3-32-32-32H320l-7.2-14.3C307.4 6.8 296.3 0 284.2 0H163.8c-12.1 0-23.2 6.8-28.6 17.7zM416 128H32L53.2 467c1.6 25.3 22.6 45 47.9 45H346.9c25.3 0 46.3-19.7 47.9-45L416 128z"/></svg><span>踢出</span>';
+        btn.onclick=()=>kickDevice(row);
+        item.appendChild(btn);
+      }
+      box.appendChild(item);
+    }
+  }catch(e){
+    box.innerHTML='<div class="dev-empty">'+esc(e&&e.message?e.message:'读取失败，TG 可能未登录')+'</div>';
+  }
+}
+async function kickDevice(row){
+  if(!row)return;
+  if(!window.confirm('踢出「'+(row.device||'该设备')+'」？\n对方会被强制下线，需要重新登录。'))return;
+  const c=accountContext();
+  try{
+    await api('/api/account/devices/terminate',{method:'POST',body:JSON.stringify({hash:row.hash}),_account:c});
+    if(!isCurrentAccount(c))return;
+    toast('已踢出 '+(row.device||'该设备'));
+    loadDevices(true);
+  }catch(e){toast(e&&e.message?e.message:'踢出失败',1)}
 }
 async function loadSessions(){
   try{const d=await api('/api/panel/sessions');$('#sessInfo').textContent='登录设备:'+d.count+' 台'}

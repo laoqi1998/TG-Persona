@@ -36,6 +36,7 @@ import os
 import gzip
 import subprocess
 import hashlib
+from urllib.parse import quote
 import hmac
 import csv
 import difflib
@@ -58,6 +59,7 @@ try:
 except ImportError:
     httpx = None  # 通知/AI 需要 httpx;缺失时降级 urllib
 
+import proxy_kernel
 from telethon import TelegramClient, errors, events
 try:
     import qrcode
@@ -604,7 +606,7 @@ GLOBAL_SETTING_KEYS = {"tz", "theme", "theme_color", "ui_component", "theme_defa
 
 def setting_db(key):
     # Do not duplicate AI/OCR/notification config or panel secrets into profiles.
-    if key in GLOBAL_SETTING_KEYS or key.startswith(("panel_", "notify_", "ai_")):
+    if key in GLOBAL_SETTING_KEYS or key.startswith(("panel_", "notify_", "ai_", "proxy_")):
         return conn
     return get_account_db()
 
@@ -765,8 +767,188 @@ _ai_cfg = {}               # AI 验证码配置缓存
 _ai_rr = {}                # provider id tuple -> next round-robin index
 _ai_usage_guard = threading.Lock()
 
+# ---------------- 账号级发送闸门 ----------------
+# FloodWait 以前只在单条任务里各自 sleep，多任务/多账号并发时仍会一起撞限流。
+# 这里做账号维度的统一门：任意一次发送/点击命中 FloodWait，整个账号先停，冷却结束再放行。
+FLOOD_GATE_MAX_WAIT = 900          # 单次最多阻塞 15 分钟，超过就先放行交给上层超时
+_flood_gate = {}                   # account id -> {"until": ts, "label": str, "seconds": int, "at": ts}
+_flood_gate_lock = threading.Lock()
+
+
+def _gate_account_id(account_id=None):
+    if account_id:
+        return str(account_id)
+    try:
+        return str(get_runtime().id)
+    except Exception:
+        return "default"
+
+
+def flood_note(seconds, label="", account_id=None):
+    """记录一次 FloodWait：该账号进入冷却，下一次发送前会先等冷却结束。"""
+    try:
+        seconds = int(seconds or 0)
+    except (TypeError, ValueError):
+        seconds = 0
+    if seconds <= 0:
+        return 0
+    aid = _gate_account_id(account_id)
+    until = time.time() + seconds
+    with _flood_gate_lock:
+        cur = _flood_gate.get(aid)
+        if cur and cur.get("until", 0) > until:
+            return int(cur["until"] - time.time())
+        _flood_gate[aid] = {"until": until, "label": str(label or "")[:40], "seconds": seconds, "at": time.time()}
+    return seconds
+
+
+def flood_status(account_id=None):
+    """给面板看：当前账号是否在冷却、还剩多少秒、是什么触发的。"""
+    aid = _gate_account_id(account_id)
+    now = time.time()
+    with _flood_gate_lock:
+        st = _flood_gate.get(aid)
+        if st and st.get("until", 0) <= now:
+            _flood_gate.pop(aid, None)
+            st = None
+        if not st:
+            return {"active": False, "remaining": 0, "seconds": 0, "label": "", "until": 0}
+        return {"active": True, "remaining": int(round(st["until"] - now)), "seconds": int(st["seconds"]),
+                "label": st.get("label", ""), "until": int(st["until"])}
+
+
+def flood_clear(account_id=None):
+    with _flood_gate_lock:
+        _flood_gate.pop(_gate_account_id(account_id), None)
+
+
+async def flood_gate_wait(account_id=None):
+    """发送前等冷却；只在账号维度等，不占其它账号。"""
+    aid = _gate_account_id(account_id)
+    started = time.time()
+    while True:
+        st = flood_status(aid)
+        if not st["active"]:
+            return
+        if time.time() - started > FLOOD_GATE_MAX_WAIT:
+            log.warning("账号 %s 冷却仍未结束（剩 %s 秒），本次先放行", aid, st["remaining"])
+            return
+        await asyncio.sleep(1.5)
+
+
+async def gated(label, factory, account_id=None):
+    """所有对外发送/点击统一走这里：先等账号冷却，命中 FloodWait 就记账再抛给上层。"""
+    await flood_gate_wait(account_id)
+    try:
+        return await factory()
+    except errors.FloodWaitError as error:
+        seconds = getattr(error, "seconds", 0) or 0
+        flood_note(seconds, label, account_id)
+        log.warning("账号触发 FloodWait：%s，冷却 %s 秒", label, seconds)
+        raise
+
+
+NOTIFY_DIGEST_ITEMS = 20
+_notify_digest_lock = threading.Lock()
+
+
+def _parse_hhmm(value):
+    m = re.fullmatch(r"\s*(\d{1,2}):(\d{2})\s*", str(value or ""))
+    if not m:
+        return None
+    hh, mm = int(m.group(1)), int(m.group(2))
+    if 0 <= hh <= 23 and 0 <= mm <= 59:
+        return hh * 60 + mm
+    return None
+
+
+def notify_quiet_active(now=None):
+    """静默时段：默认关闭；支持跨零点（23:30-07:30）。返回剩余分钟（0 表示不在静默）。"""
+    if get_setting("notify_quiet", "0") != "1":
+        return 0
+    start = _parse_hhmm(get_setting("notify_quiet_start", "23:30"))
+    end = _parse_hhmm(get_setting("notify_quiet_end", "07:30"))
+    if start is None or end is None or start == end:
+        return 0
+    moment = now or now_local()
+    cur = moment.hour * 60 + moment.minute
+    if start < end:
+        inside = start <= cur < end
+        remain = end - cur if inside else 0
+    else:
+        inside = cur >= start or cur < end
+        remain = (1440 - cur + end) % 1440 if inside else 0
+    return remain if inside else 0
+
+
+def _notify_digest_state():
+    try:
+        raw = json.loads(get_setting("notify_digest_state", "") or "{}")
+        if not isinstance(raw, dict):
+            raw = {}
+    except Exception:
+        raw = {}
+    day = now_local().strftime("%Y-%m-%d")
+    if raw.get("day") != day:
+        raw = {"day": day, "success": 0, "fail": 0, "items": [], "sent_day": raw.get("sent_day", "")}
+    raw.setdefault("success", 0)
+    raw.setdefault("fail", 0)
+    raw.setdefault("items", [])
+    raw.setdefault("sent_day", "")
+    return raw
+
+
+def notify_digest_record(kind, name, detail=""):
+    """把成功/失败记进当天汇总（不推送）。"""
+    with _notify_digest_lock:
+        st = _notify_digest_state()
+        if kind == "success":
+            st["success"] = int(st.get("success") or 0) + 1
+        else:
+            st["fail"] = int(st.get("fail") or 0) + 1
+            items = st.get("items") or []
+            line = (("%s：%s" % (name, detail)) if detail else str(name)).strip()
+            items.append(line[:160])
+            st["items"] = items[-NOTIFY_DIGEST_ITEMS:]
+        set_setting("notify_digest_state", json.dumps(st, ensure_ascii=False))
+
+
+def notify_digest_text():
+    st = _notify_digest_state()
+    lines = ["%s 汇总" % st.get("day", "")]
+    try:
+        runtimes = [runtime for runtime in account_registry.accounts.values() if not runtime.closing]
+        online = sum(1 for runtime in runtimes if runtime.tg_state.get("phase") == "ready")
+        lines.append("账号在线 %d/%d" % (online, len(runtimes)))
+    except Exception:
+        pass
+    lines.append("成功 %d 条 · 失败 %d 条" % (int(st.get("success") or 0), int(st.get("fail") or 0)))
+    items = st.get("items") or []
+    if items:
+        lines.append("失败明细：")
+        lines.extend("- " + x for x in items[-10:])
+    if int(st.get("success") or 0) == 0 and int(st.get("fail") or 0) == 0:
+        lines.append("今天没有任务结果。")
+    return "\n".join(lines)
+
+
+def notify_digest_due(now=None):
+    """到点且今天还没发过。"""
+    st = _notify_digest_state()
+    today = st.get("day")
+    if st.get("sent_day") == today:
+        return False
+    target = _parse_hhmm(get_setting("notify_digest_time", "22:00"))
+    if target is None:
+        return False
+    moment = now or now_local()
+    return moment.hour * 60 + moment.minute >= target
+
+
 def send_notify(title, text=""):
-    """失败/成功通知:Bark + TG Bot(可配置),后台异步发送不阻塞主流程"""
+    """失败/成功通知:Bark + TG Bot(可配置),后台异步发送不阻塞主流程
+    只负责"发"：任务内部直接调用的关键通知（抢注命中、会话失效等）永远不受
+    设置里的静默时段/每日汇总影响，是否降噪由 notify_event 决定。"""
     bark = str(get_setting("notify_bark", "") or "").strip()
     bt = str(get_setting("notify_bt", "") or "").strip()
     bc = str(get_setting("notify_bc", "") or "").strip()
@@ -813,10 +995,262 @@ def send_notify(title, text=""):
 
 
 def notify_event(kind, name, detail="", force=False):
-    """kind: success/fail;按设置决定是否推送，force 供任务级通知开关覆盖全局开关。"""
-    key = "notify_on_success" if kind == "success" else "notify_on_fail"
-    if force or get_setting(key, "0") == "1":
+    """kind: success/fail;按设置决定是否推送。
+    force=True 表示任务自己已经配了通知策略（如观看保号的成功/失败都通知、仅失败通知）：
+    这种一律照任务设置发，不受系统「成功/失败」开关、每日汇总和静默时段影响。
+    其余（走全局开关的）在开启每日汇总后成功只记账，静默时段内不推。"""
+    if force:
         send_notify(f"{'✅' if kind=='success' else '❌'} {name}", detail)
+        return
+    key = "notify_on_success" if kind == "success" else "notify_on_fail"
+    if get_setting(key, "0") != "1":
+        return
+    if notify_quiet_active() > 0:
+        log.info("静默时段内，跳过自动化通知：%s", name)
+        return
+    if kind == "success" and get_setting("notify_digest", "0") == "1":
+        notify_digest_record("success", name, detail)
+        return
+    if get_setting("notify_digest", "0") == "1":
+        notify_digest_record("fail", name, detail)
+    send_notify(f"{'✅' if kind=='success' else '❌'} {name}", detail)
+
+
+PROXY_TYPES = ("socks5", "socks4", "http")
+PROXY_MAX_NODES = 20
+
+
+def proxy_nodes():
+    """出口节点列表（项目级，存全局 settings）：[{id,name,type,host,port,user,pass}]。"""
+    try:
+        raw = json.loads(get_setting("proxy_nodes", "") or "[]")
+    except Exception:
+        raw = []
+    nodes = []
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, dict):
+            continue
+        host = str(item.get("host") or "").strip()
+        port = str(item.get("port") or "").strip()
+        if not re.fullmatch(r"[0-9]{1,5}", port) or not 0 < int(port) < 65536:
+            continue
+        ptype = str(item.get("type") or "socks5").strip().lower()
+        if ptype not in PROXY_TYPES:
+            ptype = "socks5"
+        nodes.append({
+            "id": str(item.get("id") or "")[:32],
+            "name": str(item.get("name") or host)[:40],
+            "type": ptype,
+            "host": host[:120],
+            "port": int(port),
+            "user": str(item.get("user") or "")[:80],
+            "pass": str(item.get("pass") or "")[:200],
+        })
+    return nodes[:PROXY_MAX_NODES]
+
+
+def proxy_active_id():
+    return (get_setting("proxy_active", "") or "").strip()
+
+
+def proxy_node_by_id(node_id):
+    """按 id 取出口节点：基础节点直接用 id，Pro 节点用 pro:<id>（映射到本机 SOCKS5 口）。"""
+    node_id = (node_id or "").strip()
+    if not node_id:
+        return None
+    if node_id.startswith("pro:"):
+        node = next((n for n in proxy_pro_nodes() if n["id"] == node_id[4:]), None)
+        if node is None or not proxy_pro_running():
+            return None
+        return {"id": node_id, "name": node["name"], "type": "socks5",
+                "host": "127.0.0.1", "port": int(node.get("local_port") or 0), "user": "", "pass": ""}
+    return next((n for n in proxy_nodes() if n["id"] == node_id), None)
+
+
+def proxy_active_node():
+    """全局选中的出口节点；空 = 走本机 IP（VPS 直接出口，不用代理）。"""
+    return proxy_node_by_id(proxy_active_id())
+
+
+def proxy_per_account_on():
+    return (get_setting("proxy_per_account", "") or "").strip().lower() in ("1", "true", "on")
+
+
+def proxy_account_nodes():
+    """账号 → 节点 id 的分配表。关掉开关也保留，只是不生效。"""
+    try:
+        raw = json.loads(get_setting("proxy_account_nodes", "") or "{}")
+    except Exception:
+        raw = {}
+    out = {}
+    if isinstance(raw, dict):
+        for account_id, node_id in raw.items():
+            account_id = str(account_id or "").strip()[:40]
+            if account_id:
+                out[account_id] = str(node_id or "").strip()[:40]
+    return out
+
+
+def proxy_for_account(account_id):
+    """账号实际使用的出口：开关打开且有分配就用分配的，否则沿用全局设置。"""
+    account_id = str(account_id or "").strip()
+    if account_id and proxy_per_account_on():
+        node = proxy_node_by_id(proxy_account_nodes().get(account_id))
+        if node:
+            return node
+    return proxy_active_node()
+
+
+def tg_proxy(account_id=None, node=None, use_active=True):
+    """Telethon 的 proxy 参数；未选节点（或节点失效）返回 None = 本机 IP 直连。"""
+    if node is not None:
+        cfg = node
+    elif not use_active:
+        cfg = None
+    elif account_id:
+        cfg = proxy_for_account(account_id)
+    else:
+        cfg = proxy_active_node()
+    if not cfg:
+        return None
+    proxy = {"proxy_type": cfg["type"], "addr": cfg["host"], "port": int(cfg["port"]), "rdns": True}
+    if cfg.get("user"):
+        proxy["username"] = cfg["user"]
+        proxy["password"] = cfg.get("pass") or ""
+    return proxy
+
+
+def proxy_pro_nodes():
+    """Pro 节点：VLESS/VMess 链接，由本机内核对内转成本机 SOCKS5。"""
+    try:
+        raw = json.loads(get_setting("proxy_pro_nodes", "") or "[]")
+    except Exception:
+        raw = []
+    nodes = []
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, dict) or not item.get("link"):
+            continue
+        try:
+            parsed = proxy_kernel.parse_link(item["link"])
+        except Exception:
+            continue
+        node = dict(parsed)
+        node["id"] = str(item.get("id") or "")[:32]
+        node["name"] = str(item.get("name") or parsed["name"])[:40]
+        node["local_port"] = int(item.get("local_port") or 0)
+        node["link"] = str(item["link"])
+        nodes.append(node)
+    return nodes[:20]
+
+
+def proxy_subs():
+    """机场订阅列表：只存链接和 UA，节点候选每次拉取时现解析，不占端口。"""
+    try:
+        raw = json.loads(get_setting("proxy_subs", "") or "[]")
+    except Exception:
+        raw = []
+    subs = []
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get("url") or "").strip()
+        if not url:
+            continue
+        subs.append({"id": str(item.get("id") or "")[:32] or "s" + secrets.token_hex(4),
+                     "name": str(item.get("name") or "机场订阅")[:40],
+                     "url": url,
+                     "ua_key": str(item.get("ua_key") or "default")[:20],
+                     "ua_custom": str(item.get("ua_custom") or "")[:200]})
+    return subs[:10]
+
+
+def mask_url(url):
+    match = re.match(r"^(https?://[^/]+)(/.*)?$", url or "", re.I)
+    if not match:
+        return url
+    tail = match.group(2) or ""
+    keep = tail[:8]
+    return match.group(1) + keep + ("…" if len(tail) > 8 else "")
+
+
+def proxy_pro_kernel():
+    flavor = (get_setting("proxy_pro_kernel", "xray") or "xray").strip().lower()
+    return flavor if flavor in proxy_kernel.KERNEL_FLAVORS else "xray"
+
+
+def proxy_pro_running():
+    return bool(proxy_kernel.kernel_status(BASE, detail=False).get("running"))
+
+
+def proxy_pro_apply(force=False):
+    """按当前 Pro 节点重写内核配置并启动；没有任何节点时直接停掉内核。"""
+    nodes = proxy_pro_nodes()
+    if not nodes:
+        proxy_kernel.stop_kernel()
+        return proxy_kernel.kernel_status(BASE, detail=False)
+    return proxy_kernel.apply_nodes(BASE, proxy_pro_kernel(), nodes, force=force)
+
+
+def proxy_label():
+    node = proxy_active_node()
+    if not node:
+        return "本机 IP（VPS 直连）"
+    return "%s · %s:%d" % (node["name"], node["host"], node["port"])
+
+
+def proxy_url(node):
+    auth = ""
+    if node.get("user"):
+        auth = "%s:%s@" % (node["user"], quote(node.get("pass") or "", safe=""))
+    return "%s://%s%s:%d" % (node["type"], auth, node["host"], int(node["port"]))
+
+
+PROXY_IP_ENDPOINTS = ("https://api.ipify.org", "https://ifconfig.me/ip", "https://ip.sb", "http://ip-api.com/line/?fields=query")
+
+
+def _pick_ip(text):
+    match = re.search(r"\b(?:\d{1,3}\.){3}\d{1,3}\b|\b[0-9a-f:]{6,}\b", text or "", re.I)
+    return match.group(0) if match else ""
+
+
+async def proxy_exit_ip(node=None):
+    """探测出口 IP：node 为空时测 VPS 本机出口，否则经该节点读取。"""
+    started = time.time()
+    if not node:
+        errors = []
+        async with httpx.AsyncClient(timeout=12, follow_redirects=True) as client:
+            for url in PROXY_IP_ENDPOINTS:
+                try:
+                    resp = await client.get(url)
+                    ip = _pick_ip(resp.text)
+                    if resp.status_code == 200 and ip:
+                        return ip, int((time.time() - started) * 1000)
+                    errors.append("%s → HTTP %s" % (url, resp.status_code))
+                except Exception as error:
+                    errors.append("%s → %s" % (url, str(error)[:60]))
+        raise RuntimeError("读不到本机出口 IP：" + "；".join(errors[:3]))
+    try:
+        from python_socks.async_.asyncio import Proxy as SocksProxy
+    except Exception:
+        raise RuntimeError("服务器缺少 python-socks，请先 pip install 'python-socks[asyncio]'") from None
+    proxy = SocksProxy.from_url(proxy_url(node))
+    sock = await proxy.connect(dest_host="api.ipify.org", dest_port=80, timeout=15)
+    reader, writer = await asyncio.open_connection(sock=sock)
+    try:
+        writer.write(b"GET / HTTP/1.1\r\nHost: api.ipify.org\r\nUser-Agent: tg-persona\r\nConnection: close\r\n\r\n")
+        await writer.drain()
+        raw = await asyncio.wait_for(reader.read(-1), 15)
+    finally:
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
+    body = raw.decode("utf-8", "replace").split("\r\n\r\n")[-1].strip()
+    ip = _pick_ip(body)
+    if not ip:
+        raise RuntimeError("代理已连通，但没读回出口 IP：%s" % body[:60])
+    return ip, int((time.time() - started) * 1000)
 
 
 def load_ai_cfg():
@@ -5056,7 +5490,7 @@ async def _send_generated_message(entity, text, **kwargs):
     intents = _track_generated_intent(key, text, kwargs.get("parse_mode", ()))
     persona_store.event(get_account_db(), "sending", {"chat_id": key, "characters": len(text)})
     try:
-        sent = await runtime.client.send_message(entity, text, **kwargs)
+        sent = await gated("发送消息", lambda: runtime.client.send_message(entity, text, **kwargs))
         persona_store.event(get_account_db(), "sent", {"chat_id": key, "message_id": getattr(sent, "id", None)})
         result = _track_generated_message(sent, key, text, kind)
     except errors.RPCError as error:
@@ -6814,7 +7248,7 @@ async def on_auto_event(event):
                 persona_store.event(get_account_db(), "click", {"message_id": event.id})
                 get_runtime().auto_last_ts[key] = now
                 btn_label = (str(getattr(target_btn, "text", "") or "").strip() or "无文字")[:24]
-                answer = await target_btn.click()
+                answer = await gated("点击按钮", lambda: target_btn.click())
                 popup = str(getattr(answer, "message", answer if isinstance(answer, str) else "") or "")
                 outcome = _redpacket_result(popup)
                 reply_desc = "点击按钮「%s」→ %s" % (btn_label, _REDPACKET_RESULT_LABELS.get(outcome, outcome))
@@ -7739,7 +8173,7 @@ async def _run_poem_group_signin(a):
     if need_box and box_button is not None:
         box_button_text = str(getattr(box_button, "text", "") or "")
         try:
-            answer = await box_button.click()
+            answer = await gated("点击按钮", lambda: box_button.click())
             box_popup = str(getattr(answer, "message", answer if isinstance(answer, str) else "") or "").strip()
             box_state = _blindbox_result(box_popup) if box_popup else "clicked"
         except errors.FloodWaitError as error:
@@ -7912,7 +8346,7 @@ async def run_signin(a):
                         if i == 0:
                             outcome_baseline = captcha_baseline
                             result_min_id = captcha_min_id
-                    callback = await b.click()
+                    callback = await gated("点击按钮", lambda: b.click())
                     button_popup = str(getattr(callback, "message", callback if isinstance(callback, str) else "") or "").strip()
                     popup_status = _signin_popup_status(button_popup, a) if button_popup else "unknown"
                     if popup_status == "failed":
@@ -8058,7 +8492,7 @@ async def run_signin(a):
                         image_button = _poem_find_button(buttons, ch)
                         if image_button is None:
                             return _task_failure(a, "古诗填空答案「%s」在按钮里找不到对应字" % ch, cmd)
-                        await image_button.click()
+                        await gated("点击按钮", lambda: image_button.click())
                         image_btn_clicked = (image_btn_clicked or "") + ch
                         if answer_index < len(poem_answers) - 1:
                             # NiuBi 这类 bot 两次点字必须间隔 5s 以上，点快了会吞掉第二次
@@ -8070,7 +8504,7 @@ async def run_signin(a):
                                          if str(getattr(button, "text", "") or "").strip() == cap_ans), None)
                     if image_button is None:
                         return _task_failure(a, "图片识别结果无法匹配机器人按钮", cmd)
-                    await image_button.click()
+                    await gated("点击按钮", lambda: image_button.click())
                     image_btn_clicked = cap_ans
                     result_min_id = max(captcha_min_id, cap_m.id)
                     log.info("签到图片识别已点击选项: %s", cap_ans)
@@ -8178,7 +8612,7 @@ async def run_scheduled_register(a, test_only=False):
         while True:
             trigger_baseline = await _message_snapshot(ent)
             trigger_min_id = max(([sent.id] if sent is not None else []) + [button_message.id] + list(trigger_baseline))
-            callback = await button.click()
+            callback = await gated("点击按钮", lambda: button.click())
             popup_text = str(getattr(callback, "message", callback if isinstance(callback, str) else "") or "")
             if not retry_interval or not match_keywords(closed_keywords, popup_text):
                 break
@@ -8429,7 +8863,7 @@ async def _finish_group_registration(a, ent, found, credential, source_chat, tes
               "source_chat": source_chat, "button": button.text, "test_only": test_only, **(extra or {})}
     baseline = await _message_snapshot(ent)
     min_id = max([button_message.id] + list(baseline))
-    callback = await button.click()
+    callback = await gated("点击按钮", lambda: button.click())
     popup = str(getattr(callback, "message", "") or "")
     detail["popup"] = redact(popup)
     status = _registration_text_status(a, popup, a["keywords"])
@@ -8805,7 +9239,7 @@ async def _click_emoji_sequence(ent, message, sequence, delay=2.0):
         button = _emoji_find_button(buttons, emoji)
         if button is None:
             raise ValueError("按钮里找不到表情 %s（第 %d 步）" % (emoji, index + 1))
-        await button.click()
+        await gated("点击按钮", lambda: button.click())
         clicked.append(emoji)
         if index >= len(sequence) - 1:
             break
@@ -9180,7 +9614,7 @@ async def _run_custom_extended(a, steps, trigger_context=None):
                     baselines[dest] = await _message_snapshot(entity)
                     watermarks[dest] = max([watermarks[dest], message.id] + list(baselines[dest]))
                     checkpoint("pending", {"kind": "click", "dest": dest, "min_id": watermarks[dest]}, queue)
-                    await selected.click()
+                    await gated("点击按钮", lambda: selected.click())
                     log_desc.append("click: ok")
                 elif kind == "wait_reply":
                     dest, entity, _ = await destination(step["from"])
@@ -9425,7 +9859,7 @@ async def run_custom(a, trigger_context=None):
                     baselines[dest] = await _message_snapshot(entity)
                     watermarks[dest] = max([watermarks[dest], message.id] + list(baselines[dest]))
                     checkpoint(index, "pending", {"kind": "click", "dest": dest, "min_id": watermarks[dest]})
-                    await selected.click()
+                    await gated("点击按钮", lambda: selected.click())
                     log_desc.append("click: ok")
                 elif kind == "wait_reply":
                     dest, entity, _ = await destination(step["from"])
@@ -11362,6 +11796,46 @@ async def cleanup_pending_accounts():
         await cleanup_pending_once()
 
 
+async def proxy_pro_watch_loop():
+    """Pro 内核看门狗：有节点却没在跑时自动拉起，30 秒一轮。"""
+    renamed = False
+    while True:
+        await asyncio.sleep(30)
+        try:
+            if not proxy_pro_nodes():
+                continue
+            if proxy_kernel.kernel_status(BASE, detail=False).get("running"):
+                continue
+            if not proxy_kernel.detect_kernels(BASE).get(proxy_pro_kernel()):
+                continue  # 用户还没装内核，不要偷偷下载
+            proxy_pro_apply(force=True)
+            log.info("Pro 内核看门狗已拉起：%s", proxy_label())
+            if not renamed:
+                renamed = True
+        except Exception as error:
+            log.warning("Pro 内核看门狗异常: %s", error)
+
+
+async def notify_digest_loop():
+    """每分钟检查一次：到点且今天没发过，就把当天结果汇总推一条。"""
+    while True:
+        try:
+            if get_setting("notify_digest", "0") == "1" and notify_digest_due():
+                if notify_quiet_active() > 0:
+                    await asyncio.sleep(60)
+                    continue
+                send_notify("📊 今日任务汇总", notify_digest_text())
+                st = _notify_digest_state()
+                st["sent_day"] = st.get("day")
+                set_setting("notify_digest_state", json.dumps(st, ensure_ascii=False))
+                log.info("已推送每日任务汇总")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.warning("每日汇总发送失败", exc_info=True)
+        await asyncio.sleep(60)
+
+
 @asynccontextmanager
 async def lifespan(app):
     set_setting("uptime_since", get_setting("uptime_since", str(int(time.time()))))
@@ -11411,16 +11885,20 @@ async def lifespan(app):
         flock_task = asyncio.create_task(_flock_heartbeat_loop())
         feedback_task = asyncio.create_task(_flock_feedback_loop())
         pending_cleanup_task = asyncio.create_task(cleanup_pending_accounts())
+        digest_task = asyncio.create_task(notify_digest_loop())
+        proxy_task = asyncio.create_task(proxy_pro_watch_loop())
         yield
     finally:
         for task in (locals().get("backup_task"), locals().get("unified_task"),
                      locals().get("knowledge_task"), locals().get("friends_task"),
                      locals().get("flock_task"),
-                     locals().get("feedback_task"), locals().get("pending_cleanup_task")):
+                     locals().get("feedback_task"), locals().get("pending_cleanup_task"),
+                     locals().get("digest_task"), locals().get("proxy_task")):
             try:
                 task.cancel()
             except AttributeError:
                 pass
+        proxy_kernel.stop_kernel()
         await account_registry.shutdown()
 
 
@@ -11507,6 +11985,70 @@ async def list_accounts():
                           "created_at": runtime.created_at}
                          for runtime in visible],
             "default_id": default_id}
+
+
+def _device_item(row):
+    def g(name, default=""):
+        value = getattr(row, name, None)
+        return default if value in (None, "") else value
+    created = getattr(row, "date_created", None)
+    active = getattr(row, "date_active", None)
+    return {
+        "hash": str(g("hash", "")),
+        "current": bool(getattr(row, "current", False)),
+        "device": str(g("device_model", "未知设备"))[:60],
+        "platform": str(g("platform", ""))[:40],
+        "system": str(g("system_version", ""))[:40],
+        "app": (str(g("app_name", "")) + (" " + str(g("app_version", "")) if g("app_version") else "")).strip()[:40],
+        "ip": str(g("ip", ""))[:45],
+        "country": str(g("country", ""))[:40],
+        "created": int(created.timestamp()) if hasattr(created, "timestamp") else 0,
+        "active": int(active.timestamp()) if hasattr(active, "timestamp") else 0,
+    }
+
+
+@app.get("/api/account/devices")
+async def account_devices():
+    """当前账号在 Telegram 上的活跃登录设备（含本面板）。"""
+    runtime = get_runtime()
+    if runtime.client is None or runtime.tg_state["phase"] != "ready":
+        raise HTTPException(409, "TG 尚未登录")
+    try:
+        from telethon.tl import functions as tg_functions
+        async with runtime.lifecycle():
+            result = await runtime.client(tg_functions.account.GetAuthorizationsRequest())
+    except Exception as error:
+        raise HTTPException(502, "读取登录设备失败：%s" % type(error).__name__)
+    rows = getattr(result, "authorizations", None) or []
+    devices = [_device_item(row) for row in rows]
+    devices.sort(key=lambda item: (not item["current"], -item["active"]))
+    return {"account": runtime.label, "devices": devices}
+
+
+@app.post("/api/account/devices/terminate")
+async def terminate_account_device(body: dict):
+    """踢掉除本面板外的其他登录（旧手机、别的脚本）。"""
+    runtime = get_runtime()
+    if runtime.client is None or runtime.tg_state["phase"] != "ready":
+        raise HTTPException(409, "TG 尚未登录")
+    target = str((body or {}).get("hash") or "").strip()
+    if not target:
+        raise HTTPException(400, "缺少设备标识")
+    try:
+        from telethon.tl import functions as tg_functions
+        async with runtime.lifecycle():
+            result = await runtime.client(tg_functions.account.GetAuthorizationsRequest())
+            current = [row for row in (getattr(result, "authorizations", None) or [])
+                       if bool(getattr(row, "current", False))]
+            if current and str(getattr(current[0], "hash", "")) == target:
+                raise HTTPException(400, "这是当前面板自己的登录，不能踢掉")
+            await runtime.client(tg_functions.account.ResetAuthorizationRequest(hash=int(target)))
+    except HTTPException:
+        raise
+    except Exception as error:
+        raise HTTPException(502, "踢出设备失败：%s" % type(error).__name__)
+    log.warning("已踢出 TG 登录设备 账号=%s", runtime.id)
+    return {"ok": True}
 
 
 @app.post("/api/accounts/default/detach")
@@ -11712,7 +12254,7 @@ async def ensure_client():
         else:
             api_id = int(api_id)
         runtime.check_live()
-        runtime.client = TelegramClient(runtime.session_path, api_id, api_hash)
+        runtime.client = TelegramClient(runtime.session_path, api_id, api_hash, proxy=tg_proxy(runtime.id))
         await runtime.client.connect()
         secure_files(runtime.directory)
         if await runtime.client.is_user_authorized():
@@ -11858,7 +12400,7 @@ async def _finalize_qr_login(item):
 
         async with runtime.lifecycle():
             await runtime.stop(secure_storage=False)
-            runtime.client = TelegramClient(runtime.session_path, int(api_id), str(api_hash))
+            runtime.client = TelegramClient(runtime.session_path, int(api_id), str(api_hash), proxy=tg_proxy(runtime.id))
         await runtime.client.connect()
         if not await runtime.client.is_user_authorized():
             raise HTTPException(500, "扫码授权未写入会话，请重新扫码")
@@ -11936,7 +12478,7 @@ async def tg_qr_start(body: QrStart):
     session_file = str(qr_dir / qr_id)
     client = None
     try:
-        client = TelegramClient(session_file, int(api_id), str(api_hash))
+        client = TelegramClient(session_file, int(api_id), str(api_hash), proxy=tg_proxy())
         await client.connect()
         qr_login = await client.qr_login()
     except Exception as error:
@@ -12468,7 +13010,7 @@ async def _ai_agent_click(entity, args):
         selected = flat[index]
     if selected is None:
         raise ValueError("没有找到匹配按钮")
-    await selected.click()
+    await gated("点击按钮", lambda: selected.click())
     return "已点击「%s」" % _ai_agent_text(getattr(selected, "text", ""), 60)
 
 
@@ -14162,6 +14704,9 @@ async def delete_rule(rid: int):
 SETTING_KEYS = ["tz", "log_keep_days", "cooldown", "delay", "ignore_bots", "api_id", "api_hash", "theme", "theme_color", "ui_component", "avatar",
                 "tg_api_mode", "tg_api_id", "tg_api_hash",
                 "notify_bark", "notify_bt", "notify_bc", "notify_on_success", "notify_on_fail",
+                "notify_digest", "notify_digest_time", "notify_quiet", "notify_quiet_start", "notify_quiet_end",
+                "proxy_nodes", "proxy_active",
+                "proxy_pro_kernel", "proxy_pro_nodes", "proxy_subs",
                 "ai_base", "ai_key", "ai_model", "ai_enabled", "ocr_enabled",
                 "flock_enabled", "flock_count", "flock_minutes", "flock_pool", "task_concurrency",
                 "water_ai_enabled", "water_ai_groups", "water_ai_start", "water_ai_end", "water_ai_prompt",
@@ -14176,7 +14721,11 @@ DEFAULTS = {"cooldown": "20", "delay": "1.0 3.0", "ignore_bots": "1", "theme": "
             "signin_global_enabled": "0", "signin_global_start": "00:05", "signin_global_end": "00:41",
             "auto_backup_enabled": "0", "auto_backup_time": "04:30", "auto_backup_account": "default",
             "auto_backup_caption_password": "0", "auto_backup_last_run": "", "auto_backup_last_error": "",
-            "auto_backup_last_file": ""}
+            "auto_backup_last_file": "",
+            "notify_digest": "0", "notify_digest_time": "22:00",
+            "notify_quiet": "0", "notify_quiet_start": "23:30", "notify_quiet_end": "07:30",
+            "proxy_nodes": "[]", "proxy_active": "",
+            "proxy_pro_kernel": "xray", "proxy_pro_nodes": "[]", "proxy_subs": "[]"}
 
 
 def migrate_theme_default():
@@ -14242,6 +14791,343 @@ async def get_settings():
     values["ai_key_present"] = bool(values.get("ai_key"))
     values["ai_key"] = ""
     return values
+
+
+def _clean_proxy_node(item, previous=None):
+    if not isinstance(item, dict):
+        raise HTTPException(400, "节点格式不正确")
+    host = str(item.get("host") or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9.\-]{1,120}", host):
+        raise HTTPException(400, "节点地址只能填域名或 IP")
+    port_raw = str(item.get("port") or "").strip()
+    if not re.fullmatch(r"[0-9]{1,5}", port_raw) or not 0 < int(port_raw) < 65536:
+        raise HTTPException(400, "节点端口须为 1-65535")
+    ptype = str(item.get("type") or "socks5").strip().lower()
+    if ptype not in PROXY_TYPES:
+        raise HTTPException(400, "节点类型只能是 socks5 / socks4 / http")
+    node_id = str(item.get("id") or "").strip()[:32]
+    if not re.fullmatch(r"[A-Za-z0-9_\-]{0,32}", node_id):
+        raise HTTPException(400, "节点 ID 不合法")
+    if not node_id:
+        node_id = "n" + secrets.token_hex(5)
+    password = str(item.get("pass") or "")
+    if password == "" and previous and previous.get("id") == node_id:
+        password = previous.get("pass") or ""  # 留空 = 沿用旧密码，不回显
+    return {"id": node_id, "name": str(item.get("name") or host).strip()[:40] or host,
+            "type": ptype, "host": host, "port": int(port_raw),
+            "user": str(item.get("user") or "").strip()[:80], "pass": password[:200]}
+
+
+def _proxy_account_rows():
+    """按账号分配出口用的账号列表：只列当前可见的账号，带已保存的分配。"""
+    mapping = proxy_account_nodes()
+    hidden_default = get_setting("default_account_hidden") == "1"
+    runtimes = [r for r in account_registry.accounts.values() if not r.closing]
+    has_other = any(r.id != "default" for r in runtimes)
+    rows = []
+    for runtime in runtimes:
+        if runtime.id == "default" and hidden_default and has_other:
+            continue
+        rows.append({"id": runtime.id, "label": runtime.label,
+                     "logged_in": runtime.tg_state["phase"] == "ready",
+                     "node_id": mapping.get(runtime.id, "")})
+    return rows
+
+
+def _proxy_payload():
+    nodes = [{"id": n["id"], "name": n["name"], "type": n["type"], "host": n["host"],
+              "port": n["port"], "user": n["user"], "has_pass": bool(n["pass"])} for n in proxy_nodes()]
+    pro = [{"id": "pro:" + n["id"], "name": n["name"], "port": n.get("local_port") or 0}
+           for n in proxy_pro_nodes() if n.get("local_port") and proxy_pro_running()]
+    return {"nodes": nodes, "active": proxy_active_id(), "active_label": proxy_label(),
+            "local_label": "本机 IP（VPS 直连）",
+            "per_account": proxy_per_account_on(), "accounts": _proxy_account_rows(),
+            "pro_nodes": pro}
+
+
+@app.get("/api/proxy")
+async def get_proxy():
+    """出口节点列表；密码只回 has_pass，不回显明文。"""
+    return _proxy_payload()
+
+
+@app.post("/api/proxy/per_account")
+async def save_proxy_per_account(body: dict):
+    """按账号分配出口：关闭只停用，不清空已保存的分配。"""
+    enabled = bool(body.get("enabled"))
+    incoming = body.get("accounts")
+    if incoming is not None and not isinstance(incoming, list):
+        raise HTTPException(400, "账号分配格式不正确")
+    known_accounts = {row["id"] for row in _proxy_account_rows()}
+    clean = dict(proxy_account_nodes())
+    if isinstance(incoming, list):
+        for item in incoming:
+            if not isinstance(item, dict):
+                continue
+            account_id = str(item.get("id") or "").strip()[:40]
+            if account_id not in known_accounts:
+                continue
+            clean[account_id] = str(item.get("node_id") or "").strip()[:40]
+    valid_nodes = {n["id"] for n in proxy_nodes()} | {"pro:" + n["id"] for n in proxy_pro_nodes()}
+    clean = {k: v for k, v in clean.items() if k in known_accounts and (not v or v in valid_nodes)}
+    set_setting("proxy_per_account", "1" if enabled else "0")
+    set_setting("proxy_account_nodes", json.dumps(clean, ensure_ascii=False))
+    return _proxy_payload()
+
+
+@app.post("/api/proxy/nodes")
+async def save_proxy_nodes(body: dict):
+    incoming = body.get("nodes")
+    if not isinstance(incoming, list):
+        raise HTTPException(400, "节点列表格式不正确")
+    if len(incoming) > PROXY_MAX_NODES:
+        raise HTTPException(400, "最多保存 %d 个节点" % PROXY_MAX_NODES)
+    previous = {n["id"]: n for n in proxy_nodes()}
+    nodes, seen = [], set()
+    for item in incoming:
+        node = _clean_proxy_node(item, previous.get(str((item or {}).get("id") or "").strip()))
+        if node["id"] in seen:
+            raise HTTPException(400, "节点 ID 重复")
+        seen.add(node["id"])
+        nodes.append(node)
+    set_setting("proxy_nodes", json.dumps(nodes, ensure_ascii=False))
+    active = proxy_active_id()
+    if active and active not in seen:
+        set_setting("proxy_active", "")
+    return {"ok": True, "nodes": len(nodes), "active": proxy_active_id()}
+
+
+@app.post("/api/proxy/active")
+async def set_proxy_active(body: dict):
+    target = str(body.get("id") or "").strip()
+    if target:
+        if target.startswith("pro:"):
+            if not any(n["id"] == target[4:] for n in proxy_pro_nodes()):
+                raise HTTPException(404, "Pro 节点不存在")
+            status = proxy_kernel.kernel_status(BASE, detail=False)
+            if not status.get("running"):
+                raise HTTPException(409, "内核还没跑起来，先点 Pro 档里的「启动」或查日志")
+        elif not any(n["id"] == target for n in proxy_nodes()):
+            raise HTTPException(404, "节点不存在")
+        set_setting("proxy_active", target)
+    else:
+        set_setting("proxy_active", "")  # 空 = 本机 IP 直连
+    return {"ok": True, "active": proxy_active_id(), "label": proxy_label()}
+
+
+@app.post("/api/proxy/test")
+async def test_proxy(body: dict):
+    """测出口 IP：不传 id 测 VPS 本机出口，传 id 测该节点。"""
+    target = str(body.get("id") or "").strip()
+    node = None
+    if target:
+        node = next((n for n in proxy_nodes() if n["id"] == target), None)
+        if node is None:
+            raise HTTPException(404, "节点不存在")
+    try:
+        ip, ms = await proxy_exit_ip(node)
+    except Exception as error:
+        raise HTTPException(502, str(error)[:200]) from None
+    return {"ok": True, "ip": ip, "ms": ms,
+            "label": ("%s · %s:%d" % (node["name"], node["host"], node["port"])) if node else "本机 IP（VPS 直连）"}
+
+
+def _pro_payload():
+    flavor = proxy_pro_kernel()
+    detected = proxy_kernel.detect_kernels(BASE)
+    nodes = proxy_pro_nodes()
+    status = proxy_kernel.kernel_status(BASE, detail=True)
+    info = detected.get(flavor) or {}
+    return {
+        "kernel": {
+            "flavor": flavor,
+            "installed": bool(info),
+            "version": info.get("version", ""),
+            "path": info.get("path", ""),
+            "source": info.get("source", ""),
+            "detected": {k: {"version": v.get("version"), "path": v.get("path"), "source": v.get("source")}
+                         for k, v in detected.items()},
+            "meta": proxy_kernel.KERNEL_META,
+            "protocols": proxy_kernel.KERNEL_PROTOCOLS[flavor],
+            "matrix": {f: list(p) for f, p in proxy_kernel.KERNEL_PROTOCOLS.items()},
+            "titles": proxy_kernel.PROTOCOL_TITLES,
+        },
+        "runtime": status,
+        "nodes": [{"id": n["id"], "name": n["name"], "protocol": n["protocol"],
+                   "remote": "%s:%s" % (n["host"], n["port"]),
+                   "params": proxy_kernel.node_summary(n)["params"],
+                   "local_port": n.get("local_port") or 0} for n in nodes],
+        "ports": [{"id": n["id"], "name": n["name"], "port": n.get("local_port") or 0} for n in nodes],
+        "active": proxy_active_id(),
+    }
+
+
+@app.get("/api/proxy/pro")
+async def get_proxy_pro():
+    """Pro 档状态：内核是否已装、是否在跑、Pro 节点与本机占用端口。"""
+    return _pro_payload()
+
+
+@app.post("/api/proxy/pro/kernel")
+async def set_proxy_pro_kernel(body: dict):
+    flavor = str(body.get("flavor") or "").strip().lower()
+    if flavor not in proxy_kernel.KERNEL_FLAVORS:
+        raise HTTPException(400, "内核只能是 xray 或 sing-box")
+    set_setting("proxy_pro_kernel", flavor)
+    return _pro_payload()
+
+
+@app.post("/api/proxy/pro/install")
+async def install_proxy_pro_kernel():
+    """点按钮才下载官方 release；装到项目自己的 relay 目录，不碰系统里的内核。"""
+    flavor = proxy_pro_kernel()
+    try:
+        result = await asyncio.to_thread(proxy_kernel.install_kernel, BASE, flavor)
+    except Exception as error:
+        raise HTTPException(502, "安装失败：%s" % str(error)[:200]) from None
+    try:
+        proxy_pro_apply(force=True)
+    except Exception as error:
+        log.warning("Pro 内核启动失败: %s", error)
+    payload = _pro_payload()
+    payload["installed"] = result
+    return payload
+
+
+@app.post("/api/proxy/pro/nodes")
+async def save_proxy_pro_nodes(body: dict):
+    """加/删 Pro 节点：解析 vless:// 或 vmess://，分配本机高位端口，重建内核配置。"""
+    incoming = body.get("nodes")
+    if not isinstance(incoming, list):
+        raise HTTPException(400, "节点列表格式不正确")
+    if len(incoming) > 20:
+        raise HTTPException(400, "Pro 节点最多 20 个")
+    nodes, seen, ports = [], set(), set()
+    for index, item in enumerate(incoming, 1):
+        if not isinstance(item, dict):
+            raise HTTPException(400, "第 %d 个节点格式不对" % index)
+        try:
+            parsed = proxy_kernel.parse_link(item.get("link") or "")
+        except ValueError as error:
+            raise HTTPException(400, "第 %d 个节点：%s" % (index, error)) from None
+        flavor = proxy_pro_kernel()
+        if parsed["protocol"] == "ss" and parsed.get("plugin"):
+            raise HTTPException(400, "第 %d 个节点：带 plugin 的 SS 暂不支持，换掉 plugin 再试" % index)
+        if not proxy_kernel.protocol_supported(parsed["protocol"], flavor):
+            raise HTTPException(400, "第 %d 个节点：%s 要 %s 内核才跑，先在上方把内核切过去再加" % (
+                index, proxy_kernel.PROTOCOL_TITLES.get(parsed["protocol"], parsed["protocol"]),
+                " / ".join(proxy_kernel.KERNEL_META[k]["title"] for k in proxy_kernel.protocol_kernels(parsed["protocol"]))))
+        node_id = str(item.get("id") or "").strip()[:32] or "p" + secrets.token_hex(5)
+        if node_id in seen:
+            raise HTTPException(400, "节点 ID 重复")
+        seen.add(node_id)
+        port = int(item.get("local_port") or 0)
+        if port and (port in ports or not proxy_kernel._port_free(port)):
+            port = 0
+        if port:
+            ports.add(port)
+        parsed.update(id=node_id, name=str(item.get("name") or parsed["name"])[:40] or parsed["name"],
+                      local_port=port, link=str(item.get("link") or ""))
+        nodes.append(parsed)
+    try:
+        proxy_kernel.allocate_ports(nodes)
+    except Exception as error:
+        raise HTTPException(409, str(error)) from None
+    set_setting("proxy_pro_nodes", json.dumps(
+        [{"id": n["id"], "name": n["name"], "link": n["link"], "local_port": n["local_port"]} for n in nodes],
+        ensure_ascii=False))
+    active = proxy_active_id()
+    if active.startswith("pro:") and active[4:] not in seen:
+        set_setting("proxy_active", "")
+    try:
+        proxy_pro_apply()
+    except Exception as error:
+        log.warning("Pro 内核应用失败: %s", error)
+    return _pro_payload()
+
+
+@app.post("/api/proxy/pro/test")
+async def test_proxy_pro_node(body: dict):
+    node_id = str(body.get("id") or "").strip()
+    node = next((n for n in proxy_pro_nodes() if n["id"] == node_id), None)
+    if node is None:
+        raise HTTPException(404, "Pro 节点不存在")
+    if not proxy_kernel.kernel_status(BASE, detail=False).get("running"):
+        raise HTTPException(409, "内核没在跑，先安装/启动内核")
+    started = time.time()
+    try:
+        ip = await asyncio.to_thread(proxy_kernel.test_local_port, int(node["local_port"]))
+    except Exception as error:
+        raise HTTPException(502, str(error)[:200]) from None
+    return {"ok": True, "ip": ip, "ms": int((time.time() - started) * 1000),
+            "label": "%s · 本地 %d" % (node["name"], int(node["local_port"]))}
+
+
+@app.get("/api/proxy/subs")
+async def get_proxy_subs():
+    """机场订阅：链接只回掩码，UA 预设在这里一并给出。"""
+    return {"subs": [{"id": s["id"], "name": s["name"], "url_masked": mask_url(s["url"]),
+                      "ua_key": s["ua_key"], "ua_custom": s["ua_custom"]} for s in proxy_subs()],
+            "presets": [{"key": k, "label": v["label"], "ua": v["ua"]}
+                        for k, v in proxy_kernel.UA_PRESETS.items()]}
+
+
+@app.post("/api/proxy/subs")
+async def save_proxy_subs(body: dict):
+    incoming = body.get("subs")
+    if not isinstance(incoming, list):
+        raise HTTPException(400, "订阅列表格式不正确")
+    if len(incoming) > 10:
+        raise HTTPException(400, "最多保存 10 个订阅")
+    previous = {s["id"]: s for s in proxy_subs()}
+    subs, seen = [], set()
+    for index, item in enumerate(incoming, 1):
+        if not isinstance(item, dict):
+            raise HTTPException(400, "第 %d 个订阅格式不对" % index)
+        sub_id = str(item.get("id") or "").strip()[:32]
+        if sub_id and not re.fullmatch(r"[A-Za-z0-9_\-]{1,32}", sub_id):
+            raise HTTPException(400, "订阅 ID 不合法")
+        url = str(item.get("url") or "").strip()
+        if not url and sub_id and sub_id in previous:
+            url = previous[sub_id]["url"]  # 留空沿用已保存链接
+        if not re.match(r"^https?://", url, re.I):
+            raise HTTPException(400, "第 %d 个订阅链接要以 http:// 或 https:// 开头" % index)
+        sub_id = sub_id or "s" + secrets.token_hex(5)
+        if sub_id in seen:
+            raise HTTPException(400, "订阅 ID 重复")
+        seen.add(sub_id)
+        ua_key = str(item.get("ua_key") or "default").strip().lower()[:20]
+        if ua_key not in proxy_kernel.UA_PRESETS and ua_key != "custom":
+            ua_key = "default"
+        subs.append({"id": sub_id, "name": str(item.get("name") or "机场订阅").strip()[:40] or "机场订阅",
+                     "url": url[:1000], "ua_key": ua_key,
+                     "ua_custom": str(item.get("ua_custom") or "").strip()[:200]})
+    set_setting("proxy_subs", json.dumps(subs, ensure_ascii=False))
+    return await get_proxy_subs()
+
+
+@app.post("/api/proxy/subs/fetch")
+async def fetch_proxy_sub(body: dict):
+    """拉订阅并解析出候选节点：只返回列表，不占端口、不进内核配置。"""
+    sub_id = str(body.get("id") or "").strip()
+    url = str(body.get("url") or "").strip()
+    ua_key = str(body.get("ua_key") or "").strip().lower()
+    ua_custom = str(body.get("ua_custom") or "").strip()
+    saved = next((s for s in proxy_subs() if s["id"] == sub_id), None) if sub_id else None
+    if saved:
+        url = url or saved["url"]
+        ua_key = ua_key or saved["ua_key"]
+        ua_custom = ua_custom or saved["ua_custom"]
+    if not url:
+        raise HTTPException(400, "先选一个订阅或填链接")
+    ua = proxy_kernel.ua_for(ua_key or "default", ua_custom)
+    try:
+        nodes = await asyncio.to_thread(proxy_kernel.fetch_subscription, url, ua)
+    except Exception as error:
+        raise HTTPException(502, str(error)[:200]) from None
+    supported = [n for n in nodes if n.get("supported")]
+    return {"ok": True, "ua": ua, "total": len(nodes), "supported": len(supported),
+            "nodes": nodes}
 
 
 @app.post("/api/settings")
@@ -14336,6 +15222,10 @@ async def update_settings(body: dict):
         if values != previous:
             for runtime in account_registry.accounts.values():
                 runtime.signin_plans.clear()
+    notify_time_keys = ("notify_digest_time", "notify_quiet_start", "notify_quiet_end")
+    for key in notify_time_keys:
+        if key in body and _parse_hhmm(body.get(key)) is None:
+            raise HTTPException(400, "时间格式应为 HH:MM，例如 22:00")
     for k, v in body.items():
         if k in SETTING_KEYS and k not in global_keys:
             if k == "ai_key" and str(v or "").strip() == "":
@@ -16000,6 +16890,8 @@ async def get_state():
         "sessions": conn.execute("SELECT COUNT(*) c FROM panel_sessions").fetchone()["c"],
         "tz": tz_name(),
         "now": now_local().strftime("%Y-%m-%d %H:%M"),
+        "flood": flood_status(),
+        "proxy": proxy_label(),
     }
 
 
