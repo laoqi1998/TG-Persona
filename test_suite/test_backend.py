@@ -7,6 +7,8 @@ import difflib
 import importlib
 import importlib.util
 from telethon.tl import functions as tl_functions, types as tl_types
+import diagnostics
+import ai_ops
 import gzip
 import asyncio
 import base64
@@ -99,6 +101,9 @@ def load_backend():
                         'CF_RETRY_GAP', 'CF_MAX_TRIES', 'CF_PREPARE_TIMEOUT', 'CF_RUN_TIMEOUT',
                         'CF_HARD_TIMEOUT', 'CF_QUEUE_WAIT', 'CF_QUEUE', 'CF_SHOT_RE',
                         '_AUTO_COLS', 'RETRY_BASE', 'GLOBAL_SETTING_KEYS', 'SETTING_KEYS', 'DEFAULTS', '_TZ_FALLBACK', '_failure_context', '_LOG_GROUPS',
+                        'SIGNIN_MIN_RUN_BUDGET', 'SCRYPT_MAXMEM',
+                        'AI_IDENTITY_GUARD', '_AI_IDENTITY_QUESTION_RE', '_AI_MODEL_IDENTITY_RE',
+                        '_AI_MODEL_VERSION_RE', '_AI_SELF_IDENTITY_RE', '_AI_IDENTITY_SAFE_REPLIES', '_AI_IDENTITY_RECENT_BY_SCOPE',
                          'DEFAULT_SIGNIN_IMAGE_PROMPT', 'DEFAULT_AI_FLOCK_PROMPT', 'DEFAULT_REGISTRATION_AI_FLOCK_PROMPT',
                          '_FLOCK_SKILL_DEFAULTS', 'AI_FLOCK_CONTEXT_MESSAGES', 'AI_FLOCK_MESSAGE_CHARS',
                          'AI_FLOCK_CONTEXT_CHARS', 'AI_FLOCK_SKILL_CHARS', 'AI_FLOCK_MAX_TOKENS',
@@ -108,6 +113,7 @@ def load_backend():
                           'AI_FLOCK_LEARNING_RANGES', 'SKILL_MAX_BYTES', 'KNOWLEDGE_MAX_BYTES', 'AI_FLOCK_KNOWLEDGE_CHARS',
                           'AI_FLOCK_MEMORY_BLOCK_MAX_BYTES', 'AI_FLOCK_DISTILL_MAX_TOKENS', '_KNOWLEDGE_INTENT', 'AUTO_BACKUP_PREFIX', 'KNOWLEDGE_UPLOAD_PREFIX', 'FRIENDS_UPLOAD_PREFIX', 'KNOWLEDGE_UPLOAD_NAME', 'FRIENDS_UPLOAD_NAME', 'SKILL_STUDY_NAMES', 'AI_REASONING_EFFORTS', 'AI_CLIENT_PROFILES', 'AI_API_MODES', '_OWNER_AI_DEFAULTS',
                           'AI_FLOCK_PROVIDER_TIMEOUT', 'AI_FLOCK_TOTAL_TIMEOUT', 'AI_FLOCK_QUEUE_TIMEOUT', 'AI_FLOCK_PROVIDER_RETRY_AFTER',
+                          '_game_recent', '_game_last_answer', '_game_crowd_jobs', 'CROWD_NEED',
                           'MEMORY_ENTRY_MAX_CHARS', 'MEMORY_HARD_CAP_CHARS', 'MEMORY_POOL_MAX', 'SKILL_PINNED_BONUS',
                           'SKILL_FIXED_RATIO', 'SKILL_RECENT_MAX', 'SKILL_DETAIL_MAX', 'SKILL_SUMMARY_MAX',
                           'SKILL_FADING_MAX_COUNT', 'SKILL_FADING_IDLE_DAYS', 'STUDY_PER_GROUP_MAX', 'STUDY_TOTAL_MAX',
@@ -116,7 +122,7 @@ def load_backend():
                         'KNOWLEDGE_MAX_BYTES', 'SKILL_MAX_BYTES',
                         '_LE_REPEAT', '_LE_CATEGORY_WORDS', '_LE_NEUTRAL', '_LE_SIGNAL', '_LE_CHARS',
                         '_LE_REPLAY', '_LE_STATS', '_LE_SAMPLES', '_LE_FLUSH_AT', "PEOPLE_LINES", "PEOPLE_WHITE_LINES", "PEOPLE_BUDGET", "PEOPLE_SAMPLE_STEP", "_PEOPLE_RUNNING", "_PEOPLE_TRACE", "PEOPLE_PERSONA_SECTIONS", "PEOPLE_PERSONA_MAX_CHARS", "PEOPLE_MBTI_OK", "PEOPLE_ZODIAC_OK", "STUDY_LAYER_DETAIL_MAX", "STUDY_LAYER_SUMMARY_MAX", "STUDY_LAYER_MAX_WORK", "STUDY_LAYER_PAGE_MERGED", "RECALL_FLOOR", "RECALL_DUP_RATIO", "RECALL_STABLE_RATIO", "PEOPLE_PROFILE_PROMPT", "_POEM_PUNCT", "POEM_MASK_CHARS", "POEM_FILL_MASK_CHARS", "_poem_lines", "_poem_lock",
-                        'MEMORY_STALE_DAYS', 'SENT_DEDUPE_SECONDS', 'BUBBLE_SPLIT_RATIO',
+                        'MEMORY_STALE_DAYS', 'SENT_DEDUPE_SECONDS', 'BUBBLE_SPLIT_RATIO', '_TEMPLATE_FORMAT', '_TEMPLATE_VERSION', '_TEMPLATE_MAX_BYTES', '_TEMPLATE_ID_KEYS', '_TEMPLATE_JSON_KEYS', '_CREDENTIAL_TASK_TYPES', '_TEMPLATE_TASK_TYPES',
                         'BUBBLE_SPLIT_RATIO_AFTER_GRAB', 'BUBBLE_MAX_PARTS', 'WEB_SIGNIN_UA',
                         'CC_REGISTER_SITE', 'CC_CODE_RE', 'CC_CODE_SKIP_RE', 'CC_CODE_FRESH_RE',
                         'TEXT_CAPTCHA_PROMPT', 'TEXT_CAPTCHA_WORDS', 'TEXT_CAPTCHA_ACTION_WORDS',
@@ -125,7 +131,8 @@ def load_backend():
                         'EMOJI_SEQ_WORDS', '_EMOJI_CHAR_RE', '_EMOJI_SPLIT_RE', 'SESSION_PROBE_GRACE',
                         'FLOOD_GATE_MAX_WAIT', '_flood_gate', '_flood_gate_lock',
                         'NOTIFY_DIGEST_ITEMS', '_notify_digest_lock',
-                        'PROXY_TYPES', 'PROXY_MAX_NODES', 'DEPS_TABLE', '_SESSION_DEAD_ERRORS', '_SESSION_DUP_ERRORS'}
+                        'PROXY_TYPES', 'PROXY_MAX_NODES', 'DEPS_TABLE', '_SESSION_DEAD_ERRORS', '_SESSION_DUP_ERRORS',
+                        'GUARD_DEFAULT_BOT', 'GUARD_DEFAULT_BTN', 'GUARD_BUTTON_HINTS', 'GUARD_BUTTON_SKIP'}
     selected = []
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -210,7 +217,8 @@ def load_backend():
             self.status=status
             super().__init__(message)
     runtime = RuntimeFixture()
-    names.update(get_runtime=lambda:runtime, AccountError=FixtureAccountError, AIRequestScheduler=AIRequestScheduler)
+    names.update(get_runtime=lambda:runtime, AccountError=FixtureAccountError, AIRequestScheduler=AIRequestScheduler,
+                 diagnostics=diagnostics, ai_ops=ai_ops)
     code = compile(ast.fix_missing_locations(ast.Module(body=selected, type_ignores=[])), str(SOURCE), 'exec')
     # 禁止执行器读文件或创建真实数据库，即使未来代码引入意外初始化也立刻失败。
     with patch('builtins.open', side_effect=AssertionError('测试拒绝文件I/O')), \
@@ -229,7 +237,7 @@ def request(peer='198.51.100.1', scheme='http', **headers):
 
 
 def message(mid, text='', out=False, buttons=None, photo=None):
-    return SimpleNamespace(id=mid, raw_text=text, out=out, photo=photo, media=None,
+    return SimpleNamespace(id=mid, raw_text=text, out=out, photo=photo, media=None, buttons=buttons,
                            get_buttons=AsyncMock(return_value=buttons or []))
 
 
@@ -530,15 +538,15 @@ class BackendBase(unittest.IsolatedAsyncioTestCase):
         self.b['_signin_tick']()
         self.assertNotIn(aid, self.b['_auto_running'])
 
-    async def test_signin_window_timeout_is_failure_not_success(self):
+    async def test_signin_crossing_window_end_still_finishes_with_min_budget(self):
+        # 00:57 这类窗口末尾：旧逻辑按剩余秒数截断，直接判 unconfirmed；现在给最小预算跑完
         aid = await self.create(win_end='09:01')
         self.b['run_signin'] = AsyncMock(return_value=True)
         self.b['_signin_deadline'] = lambda *_: time.time()-1
         await self.execute(aid)
-        self.assertEqual(self.row(aid)['last_at'], '')
-        self.assertEqual(self.row(aid)['last_status'], 'unconfirmed')
-        self.b['run_signin'].assert_not_awaited()
-        self.assertEqual(self.b['conn'].execute("SELECT COUNT(*) FROM hits WHERE ok=0").fetchone()[0], 1)
+        self.assertEqual(self.row(aid)['last_status'], 'success')
+        self.assertEqual(self.row(aid)['last_at'], '2026-10-30')
+        self.b['run_signin'].assert_awaited_once()
 
     async def test_duplicate_update_and_running_conflict(self):
         aid = await self.create(type='keepalive', reply_text='hello', poll_interval=3600)
@@ -666,6 +674,52 @@ class BackendBase(unittest.IsolatedAsyncioTestCase):
         self.b['client'].send_message.assert_awaited_once_with('entity', '你好', parse_mode=None)
         self.b['_call_ai_any'].assert_awaited_once()
         self.assertEqual(self.b['_call_ai_any'].await_args.kwargs['max_tokens'], 128)
+
+    async def test_custom_miniapp_open_runs_browser_steps_and_continues(self):
+        aid = await self.create(type='custom', target='@holivator_bot', custom_steps=json.dumps([
+            {'t': 'miniapp_open', 'bot': 'target', 'start_cmd': '/start', 'panel_kw': '',
+             'btn_kw': '打开 Mini App', 'btn_chain': '', 'success_kw': '已签到',
+             'timeout_ms': 450000},
+            {'t': 'wait_cf'},
+            {'t': 'browser_click', 'text': '签到'},
+            {'t': 'browser_wait_result'},
+            {'t': 'send', 'to': 'target', 'text': 'done', 'reply': False},
+        ]))
+        calls = []
+
+        async def fake_run(client, target, proxy=None, shot_dir=None, dry=False, log=None):
+            calls.append(target)
+            self.assertEqual(target['bot'], '@holivator_bot')
+            self.assertEqual([row['type'] for row in target['steps']],
+                             ['wait_cf', 'click', 'wait_result'])
+            self.assertEqual(target['steps'][1]['text'], '签到')
+            self.assertFalse(dry)
+            return {'ok': True, 'text': '已签到', 'shots': [], 'url': '', 'signed': True}
+
+        parsed = self.b['parse_steps'](self.row(aid)['custom_steps'])
+        self.assertTrue(self.b['_has_extended_step'](parsed))
+        with patch.object(cf_signin, 'run_target', new=AsyncMock(side_effect=fake_run)):
+            ok = await self.b['run_custom'](self.row(aid))
+        self.assertTrue(ok, dict(self.b['conn'].execute('SELECT reply,detail FROM hits ORDER BY id DESC').fetchone()))
+        self.assertEqual(len(calls), 1)
+        self.b['client'].send_message.assert_awaited_once_with('entity', 'done', parse_mode=None)
+        self.assertEqual(self.b['conn'].execute('SELECT ok FROM hits ORDER BY id DESC').fetchone()[0], 1)
+
+    async def test_custom_miniapp_open_failure_resets_checkpoint(self):
+        aid = await self.create(type='custom', target='@holivator_bot', custom_steps=json.dumps([
+            {'t': 'miniapp_open', 'bot': 'target', 'btn_kw': '打开 Mini App',
+             'success_kw': '已签到', 'timeout_ms': 450000},
+            {'t': 'browser_click', 'text': '签到'},
+            {'t': 'browser_wait_result'},
+        ]))
+        async def fake_run(*args, **kwargs):
+            return {'ok': False, 'text': '页面停在登录/注册', 'shots': [], 'url': '', 'signed': False}
+        with patch.object(cf_signin, 'run_target', new=AsyncMock(side_effect=fake_run)):
+            self.assertFalse(await self.b['run_custom'](self.row(aid)))
+        state = self.b['conn'].execute('SELECT state FROM workflow_checkpoints WHERE task_id=?', (aid,)).fetchone()
+        self.assertNotEqual(state[0], 'pending')
+        reply = self.b['conn'].execute('SELECT reply FROM hits ORDER BY id DESC').fetchone()[0]
+        self.assertIn('页面停在登录/注册', reply)
 
     async def test_custom_send_wait_reply_does_not_use_old_success(self):
         aid = await self.create(type='custom', custom_steps=json.dumps([
@@ -802,7 +856,8 @@ class BackendBase(unittest.IsolatedAsyncioTestCase):
         await self.b['on_auto_event'](self._redpacket_event(
             211, '-100558', '🧧恭喜，你领取到了\n𝙈𝙖𝙠𝙠𝙖 ℙ𝕒𝕜𝕜𝕒 の 300积分'))
         sent = [str(call.args[1]) for call in self.b['client'].send_message.await_args_list if len(call.args) > 1]
-        self.assertIn('xxlb！', ' '.join(sent))
+        self.assertEqual(sent.count('xxlb！'), 1)
+        self.assertEqual(self.b['send_notify'].call_count, 1)
 
     async def test_custom_group_trigger_queues_button_and_start_context(self):
         self.b['_running']['paused'] = False
@@ -1230,3 +1285,148 @@ class SessionProbeTests(unittest.IsolatedAsyncioTestCase):
         self.b['_session_probe_note'](runtime, 'ok', 'user', {})
         self.assertEqual(len(hits), 1, '正常不写日志')
         self.assertEqual(runtime.session_probe['status'], 'ok')
+
+
+class EmbyWatchProxyTests(unittest.IsolatedAsyncioTestCase):
+    """观看保号出口：默认直连、可跟全局、可指定节点，失效不静默直连。"""
+
+    def setUp(self):
+        self.b = load_backend()
+
+    async def asyncTearDown(self):
+        self.b['conn'].close()
+
+    def _node(self, node_id="us1", name="美国节点"):
+        return {"id": node_id, "name": name, "type": "socks5",
+                "host": "127.0.0.1", "port": 1080, "user": "", "pass": ""}
+
+    async def test_default_is_direct(self):
+        self.assertEqual(self.b['emby_watch_proxy']({}), "")
+        self.assertEqual(self.b['proxy_choice_label'](""), "本机直连")
+
+    async def test_follow_uses_active_exit(self):
+        nodes = [self._node()]
+        self.b['set_setting']("proxy_nodes", json.dumps(nodes))
+        self.b['set_setting']("proxy_active", "us1")
+        self.b['set_setting']("proxy_emby_node", "follow")
+        self.assertEqual(self.b['emby_watch_proxy']({}), "socks5://127.0.0.1:1080")
+
+    async def test_specific_node_overrides_active(self):
+        nodes = [self._node("jp1", "日本节点"), self._node("us1", "美国节点")]
+        self.b['set_setting']("proxy_nodes", json.dumps(nodes))
+        self.b['set_setting']("proxy_active", "jp1")
+        self.b['set_setting']("proxy_emby_node", "us1")
+        self.assertEqual(self.b['emby_watch_proxy']({}), "socks5://127.0.0.1:1080")
+        self.assertIn("美国节点", self.b['proxy_choice_label']("us1"))
+
+    async def test_missing_node_fails_loudly(self):
+        self.b['set_setting']("proxy_emby_node", "gone")
+        with self.assertRaises(ValueError) as ctx:
+            self.b['emby_watch_proxy']({})
+        self.assertIn("出口节点已失效", str(ctx.exception))
+
+    async def test_saving_basic_nodes_keeps_valid_watch_choice(self):
+        self.b['set_setting']("proxy_nodes", json.dumps([self._node()]))
+        vless = ("vless://11111111-2222-3333-4444-555555555555@jp.example.com:443"
+                 "?encryption=none&security=reality&sni=www.cloudflare.com&fp=chrome&pbk=PUBKEY&sid=ab12"
+                 "&type=tcp&flow=xtls-rprx-vision#%E6%97%A5%E6%9C%AC")
+        self.b['set_setting']("proxy_pro_nodes", json.dumps([
+            {"id": "px", "name": "Pro 节点", "link": vless, "local_port": 10808}]))
+        self.b['set_setting']("proxy_emby_node", "pro:px")
+        await self.b['save_proxy_nodes']({"nodes": [self._node()]})
+        self.assertEqual(self.b['get_setting']("proxy_emby_node"), "pro:px")
+
+    async def test_endpoint_saves_choice_and_rejects_unknown(self):
+        self.b['set_setting']("proxy_nodes", json.dumps([self._node()]))
+        result = await self.b['set_proxy_emby']({"node": "us1"})
+        self.assertTrue(result["ok"])
+        self.assertEqual(self.b['get_setting']("proxy_emby_node"), "us1")
+        self.assertIn("美国节点", result["emby_label"])
+        with self.assertRaises(Exception) as ctx:
+            await self.b['set_proxy_emby']({"node": "nope"})
+        self.assertIn("不存在", str(ctx.exception))
+
+
+class NotificationEgressTests(unittest.IsolatedAsyncioTestCase):
+    """通知出口：默认跟全局，可直连或指定节点；发送时真正把代理交给 httpx。"""
+
+    def setUp(self):
+        self.b = load_backend()
+
+    async def asyncTearDown(self):
+        self.b['conn'].close()
+
+    def _node(self, node_id="us1", name="美国节点", port=1080):
+        return {"id": node_id, "name": name, "type": "socks5",
+                "host": "127.0.0.1", "port": port, "user": "", "pass": ""}
+
+    async def test_default_follows_global(self):
+        self.b['set_setting']("proxy_nodes", json.dumps([self._node()]))
+        self.b['set_setting']("proxy_active", "us1")
+        self.assertEqual(self.b['notify_egress_choice'](), "follow")
+        self.assertEqual(self.b['notify_egress_url'](), "socks5://127.0.0.1:1080")
+        self.assertIn("美国节点", self.b['notify_egress_label']())
+
+    async def test_direct_and_specific_node(self):
+        nodes = [self._node("us1", "美国节点", 1080), self._node("jp1", "日本节点", 1081)]
+        self.b['set_setting']("proxy_nodes", json.dumps(nodes))
+        self.b['set_setting']("proxy_active", "us1")
+        self.b['set_setting']("proxy_notify_node", "direct")
+        self.assertEqual(self.b['notify_egress_url'](), "")
+        self.b['set_setting']("proxy_notify_node", "jp1")
+        self.assertEqual(self.b['notify_egress_url'](), "socks5://127.0.0.1:1081")
+        self.assertIn("日本节点", self.b['notify_egress_label']())
+
+    async def test_missing_node_fails_loudly(self):
+        self.b['set_setting']("proxy_notify_node", "gone")
+        with self.assertRaises(ValueError) as ctx:
+            self.b['notify_egress_url']()
+        self.assertIn("通知出口节点已失效", str(ctx.exception))
+
+    async def test_bark_and_tg_send_use_selected_proxy(self):
+        self.b['set_setting']("proxy_nodes", json.dumps([self._node()]))
+        self.b['set_setting']("proxy_active", "us1")
+        self.b['set_setting']("notify_bark", "https://api.day.app/test")
+        self.b['set_setting']("notify_bt", "123:token")
+        self.b['set_setting']("notify_bc", "456")
+        self.b['bark_icon_url'] = lambda: ""
+        calls = []
+
+        class Response:
+            def raise_for_status(self):
+                return None
+            def json(self):
+                return {"code": 200}
+
+        class Client:
+            def __init__(self, **kwargs):
+                calls.append(kwargs)
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *args):
+                return False
+            async def post(self, *args, **kwargs):
+                return Response()
+
+        self.b['httpx'] = SimpleNamespace(AsyncClient=Client)
+        self.assertTrue(await self.b['_send_bark_notify']("标题", "正文"))
+        self.assertTrue(await self.b['_send_tg_notify']("标题", "正文"))
+        self.assertEqual([call.get("proxy") for call in calls],
+                         ["socks5://127.0.0.1:1080", "socks5://127.0.0.1:1080"])
+
+    async def test_notification_error_masks_proxy_credentials(self):
+        text = self.b['_notification_test_error'](
+            RuntimeError("socks5://user:pass@127.0.0.1:1080 failed"))
+        self.assertNotIn("user:pass", text)
+        self.assertIn("[代理已隐藏]", text)
+
+
+class SkillMaintenanceGateTests(unittest.TestCase):
+    def test_scheduled_distill_and_upload_stop_when_learning_is_off(self):
+        b = load_backend()
+        values = {'flock_learning_enabled': '0', 'flock_learning_unlimited': '0',
+                  'flock_deep_learning_enabled': '0'}
+        b['get_setting'] = lambda key, default=None: values.get(key, default)
+        self.assertFalse(b['_skill_maintenance_allowed']())
+        values['flock_learning_enabled'] = '1'
+        self.assertTrue(b['_skill_maintenance_allowed']())

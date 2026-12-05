@@ -235,6 +235,40 @@ class AIProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.b['_flock_split'](self.b['_flock_reply']('嗯 行'))[2], '嗯 行')
         self.assertEqual(self.b['_flock_split'](self.b['_flock_reply']('8|晚点说'))[2], '晚点说')
 
+    def test_flock_reply_never_exposes_model_or_vendor(self):
+        pool = self.b['_AI_IDENTITY_SAFE_REPLIES']
+        for phrase in ('真是本人', '本人，真不是 AI', '你猜', '看着像 AI？',
+                       'AI 有我这么闲？', '咋的，非得是 AI 才合理？',
+                       '真要 AI，我早去写代码了', '不信也没办法，真是我',
+                       'AI 和你说这些就是纯浪费 Token', '不是，真不是 AI 啊',
+                       '不是，我被 AI 替代了？', '都觉得我是 AI'):
+            self.assertIn(phrase, pool)
+        self.assertNotIn('别扒了，就是个群友', pool)
+        got = self.b['_flock_split'](self.b['_flock_reply']('Agnes-3.0-flash, Sapiens AI 做的',
+                                                           trigger='你是什么 AI'))[2]
+        self.assertIn(got, pool)
+        for answer in ('Agnes-3.0-flash, Sapiens AI 做的',
+                       '我是 GPT-4o，OpenAI 做的',
+                       '底层跑的是 claude-3.5-sonnet',
+                       '3.0-flash'):
+            got = self.b['_flock_split'](self.b['_flock_reply'](answer, trigger='你是什么模型'))[2]
+            self.assertIn(got, pool)
+        # 没问身份、只是正常聊技术时不误伤。
+        got = self.b['_flock_split'](self.b['_flock_reply']('GPT 的接口文档我回头看看'))[2]
+        self.assertEqual(got, 'GPT 的接口文档我回头看看')
+
+    def test_identity_safe_replies_do_not_repeat_in_same_group(self):
+        pool = self.b['_AI_IDENTITY_SAFE_REPLIES']
+        self.b['_AI_IDENTITY_RECENT_BY_SCOPE'].clear()
+        got = []
+        for _ in range(len(pool)):
+            text = self.b['_flock_split'](self.b['_flock_reply'](
+                '我是 GPT-4o，OpenAI 做的', trigger='你是什么模型', scope='-100123'))[2]
+            got.append(text)
+        self.assertEqual(len(set(got)), len(pool))
+        self.assertEqual(set(got), set(pool))
+        self.assertIn('-100123', self.b['_AI_IDENTITY_RECENT_BY_SCOPE'])
+
     async def test_all_fail_error_is_redacted_and_provider_limit_validates(self):
         await self.b['create_ai_provider'](self.body())
         async def fail(cfg, *_args, **_kwargs):

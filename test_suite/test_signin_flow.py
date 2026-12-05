@@ -1,5 +1,6 @@
 """消息时序/延迟回归，只用假消息与假识别器，不读取真实验证码或连接 TG。"""
 import asyncio
+import time
 from datetime import datetime, timezone, timedelta
 from types import SimpleNamespace
 import unittest
@@ -171,6 +172,30 @@ class SigninFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(options,['苹果','香蕉']);self.assertIn(('image_click','苹果'),self.events)
         self.assertNotIn(('send','苹果'),self.events);self.assertEqual(self.row(aid)['last_status'],'success')
 
+    async def test_text_math_can_click_answer_option(self):
+        clicked=[]
+        async def choose(value):
+            clicked.append(value)
+            if value=='7': self.phase='result'
+        async def choose8(): await choose('8')
+        async def choose10(): await choose('10')
+        async def choose1(): await choose('1')
+        async def choose7(): await choose('7')
+        buttons=[[SimpleNamespace(text='8',click=AsyncMock(side_effect=choose8)),
+                  SimpleNamespace(text='10',click=AsyncMock(side_effect=choose10))],
+                 [SimpleNamespace(text='1',click=AsyncMock(side_effect=choose1)),
+                  SimpleNamespace(text='7',click=AsyncMock(side_effect=choose7))]]
+        question=message(102,'签到验证\n6 + 1 = ?',buttons=buttons)
+        aid=await self.create(signin_captcha=0,signin_recognition_mode='text',
+                              signin_image_action='click')
+        self.b['_await_signin_text_captcha']=AsyncMock(return_value=(question,'6 + 1 = ?'))
+        await self.run_flow(aid)
+        self.assertEqual(clicked,['7'])
+        self.assertNotIn(('send','7'),self.events)
+        detail=self.b['conn'].execute('SELECT detail FROM hits ORDER BY id DESC').fetchone()[0]
+        self.assertIn('"image_action": "选择答案"',detail)
+        self.assertEqual(self.row(aid)['last_status'],'success')
+
     async def test_image_wait_accepts_fresh_non_captcha_picture_but_rejects_welcome_card(self):
         target=photo_message(102,'图中是什么物品？',2)
         self.b['client'].get_messages=AsyncMock(return_value=[target])
@@ -282,6 +307,58 @@ class SigninFlowTests(unittest.IsolatedAsyncioTestCase):
         _,status=await self.b['_await_signin_result']('entity',103,baseline=baseline,require_success=True)
         self.assertEqual(status,'success')
 
+    async def test_button_edit_without_new_message_marks_task_success(self):
+        # 端到端：点完按钮后 bot 只改原消息按钮、不发新消息，任务应记成功并通知
+        from unittest.mock import Mock
+        menu=photo_message(101,'请选择功能',1)
+        async def click():
+            menu.buttons=[[SimpleNamespace(text='签到成功')]]
+            return None
+        menu.buttons=[[SimpleNamespace(text='签到',click=click)]]
+        menu.get_buttons=AsyncMock(side_effect=lambda: menu.buttons)
+        async def send(_ent,_text): return SimpleNamespace(id=100)
+        self.b['client']=SimpleNamespace(send_message=AsyncMock(side_effect=send),
+                                         get_messages=AsyncMock(return_value=[menu]))
+        self.b['resolve_entity']=AsyncMock(return_value='entity')
+        self.b['send_notify']=self.b['notify_event']=Mock()
+        aid=await self.create(signin_captcha=0,signin_recognition_mode='none',btn_text='签到')
+        with patch.object(asyncio,'sleep',new=AsyncMock()):
+            await self.b['_execute_auto'](aid,manual=True)
+        self.assertEqual(self.row(aid)['last_status'],'success')
+        self.assertTrue(self.b['notify_event'].called)
+
+    async def test_edited_button_text_counts_as_success_without_new_message(self):
+        # bot 不新发消息、也不弹窗，只把原消息按钮从“签到”改成“签到成功”
+        menu=photo_message(95,'请选择功能',1,buttons=[[SimpleNamespace(text='签到')]])
+        baseline={95:self.b['_message_signature'](menu)}
+        menu.buttons=[[SimpleNamespace(text='签到成功')]]
+        self.b['client'].get_messages=AsyncMock(return_value=[menu])
+        text,status=await self.b['_await_signin_result']('entity',100,require_success=True,timeout=0.01,
+                                                         baseline=baseline,watch_ids=[95],detect_edits=True)
+        self.assertEqual(status,'success');self.assertIn('签到成功',text)
+
+    async def test_unchanged_old_button_is_not_success(self):
+        menu=photo_message(95,'请选择功能',1,buttons=[[SimpleNamespace(text='签到成功')]])
+        baseline={95:self.b['_message_signature'](menu)}
+        self.b['client'].get_messages=AsyncMock(return_value=[menu])
+        _,status=await self.b['_await_signin_result']('entity',100,require_success=True,timeout=0.01,
+                                                      baseline=baseline,watch_ids=[95],detect_edits=True)
+        self.assertEqual(status,'unknown')
+
+    async def test_reply_only_mode_ignores_button_edits(self):
+        menu=photo_message(95,'请选择功能',1,buttons=[[SimpleNamespace(text='签到')]])
+        baseline={95:self.b['_message_signature'](menu)}
+        menu.buttons=[[SimpleNamespace(text='签到成功')]]
+        self.b['client'].get_messages=AsyncMock(return_value=[menu])
+        _,status=await self.b['_await_signin_result']('entity',100,require_success=True,timeout=0.01,
+                                                      baseline=baseline,watch_ids=[95],detect_edits=False)
+        self.assertEqual(status,'unknown')
+
+    async def test_button_evidence_text_includes_message_and_buttons(self):
+        menu=photo_message(95,'今日签到',1,buttons=[[SimpleNamespace(text='签到成功')]])
+        text=self.b['_signin_message_text'](menu)
+        self.assertIn('今日签到',text);self.assertIn('按钮：签到成功',text)
+
     async def test_scheduled_failures_notify_once_only_after_retry_budget_exhausted(self):
         aid=await self.create(retries=1,success_kw='永不命中')
         self.b['run_signin']=AsyncMock(return_value=False)
@@ -326,6 +403,18 @@ class SigninFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.row(copied)['refresh_buttons'],0)
         for values in ({'command_delay':-1},{'button_delay':121},{'command_delay':float('nan')},{'refresh_buttons':2}):
             with self.subTest(values=values), self.assertRaises(HTTPException): await self.create(**values)
+
+    async def test_tail_task_gets_minimum_budget_instead_of_window_end_timeout(self):
+        # 窗口末尾才轮到执行时，旧逻辑只给剩余几秒，必然 unconfirmed；现在至少给 120 秒跑完
+        aid=await self.create(win_start='08:00',win_end='12:00')
+        async def slow(_):
+            await asyncio.sleep(0.05)
+            return True
+        self.b['run_signin']=slow
+        self.b['_signin_deadline']=lambda *args, **kwargs: time.time()+0.01
+        await self.b['_execute_auto'](aid,manual=False)
+        self.assertEqual(self.row(aid)['last_status'],'success')
+        self.assertEqual(self.row(aid)['last_at'],'2026-10-30')
 
 
 if __name__ == '__main__':

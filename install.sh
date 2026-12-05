@@ -82,13 +82,26 @@ fi
 
 OPTIONAL_MISSING=$("$INSTALL_DIR/venv/bin/python" -c '
 import importlib.util
-mods=[("qrcode","扫码登录"),("PIL","二维码图片"),("ddddocr","验证码识别"),("playwright","CF 验证签到"),("httpx","通知与 AI")]
+mods=[("qrcode","扫码登录"),("PIL","截图与二维码"),("ddddocr","验证码识别"),("playwright","MiniApp 签到"),("httpx","通知与 AI")]
 print("、".join(label for mod,label in mods if importlib.util.find_spec(mod) is None))
 ' 2>/dev/null || true)
 if [ -n "$OPTIONAL_MISSING" ]; then
     warn "以下可选依赖未就绪: ${OPTIONAL_MISSING}；面板内对应功能首次使用时会提示自助安装"
 else
     ok "可选依赖齐全"
+fi
+
+# ---------- 4.5 安装宿主 Agent（服务器管理） ----------
+# 面板容器/进程本身不提权；文件与命令由宿主 root Agent 通过 Unix socket 执行。
+if [ -f "$INSTALL_DIR/agent/install.sh" ]; then
+    ask "安装宿主 Agent（服务器管理）..."
+    if TG_PANEL_DATA_DIR="$INSTALL_DIR/data" bash "$INSTALL_DIR/agent/install.sh"; then
+        ok "宿主 Agent 已就绪"
+    else
+        warn "宿主 Agent 安装失败；面板仍可启动，服务器管理页会显示安装提示"
+    fi
+else
+    warn "未找到 agent/install.sh，跳过宿主 Agent"
 fi
 
 # ---------- 5. 生成 systemd 服务 ----------
@@ -107,6 +120,8 @@ After=network.target
 Type=simple
 WorkingDirectory=$INSTALL_DIR
 ExecStart=$INSTALL_DIR/venv/bin/python -m uvicorn main:app --host 0.0.0.0 --port $PORT --no-proxy-headers
+Environment=TG_AGENT_SOCKET=/run/tg-persona-agent/agent.sock
+Environment=TG_AGENT_TOKEN_FILE=/run/tg-persona-agent/token
 Restart=always
 RestartSec=5
 

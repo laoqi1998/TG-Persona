@@ -1,0 +1,15 @@
+.git
+.github
+data
+venv
+.venv
+__pycache__
+**/__pycache__
+*.pyc
+test_suite
+release_tools
+assets
+*.log
+.tmp-tool-results
+# 官网源码归档，不参与镜像构建
+website-source

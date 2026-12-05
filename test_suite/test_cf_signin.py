@@ -1,11 +1,44 @@
-"""CF 验证签到（小程序 + Turnstile）：配置与载荷的纯逻辑，不联网、不起浏览器。"""
+"""MiniApp 签到（小程序 + 可选 Turnstile）：配置与载荷的纯逻辑，不联网、不起浏览器。"""
+import asyncio
 import json
+import tempfile
+import time
 import unittest
+from unittest.mock import AsyncMock, Mock, patch
 from types import SimpleNamespace
 from pathlib import Path
 
 import cf_signin
 from test_backend import load_backend
+
+
+class CfReturnUrlTests(unittest.TestCase):
+    def test_userpic_in_photo_is_not_return_url(self):
+        body = json.dumps({
+            'success': True,
+            'user': {'photo_url': 'https://t.me/i/userpic/320/abc.svg'},
+        })
+        self.assertEqual(cf_signin._extract_return_url(body, '@Bocchi_the_Roc_bot'), '')
+
+    def test_return_url_must_be_bot_deep_link(self):
+        body = json.dumps({'return_url': 'https://t.me/i/userpic/320/abc.svg'})
+        self.assertEqual(cf_signin._extract_return_url(body, '@Bocchi_the_Roc_bot'), '')
+        body = json.dumps({'return_url': 'https://example.com/start'})
+        self.assertEqual(cf_signin._extract_return_url(body, '@Bocchi_the_Roc_bot'), '')
+
+    def test_return_url_bot_must_match_target(self):
+        body = json.dumps({'return_url': 'https://t.me/Other_bot?start=abc'})
+        self.assertEqual(cf_signin._extract_return_url(body, '@Bocchi_the_Roc_bot'), '')
+        body = json.dumps({'return_url': 'https://t.me/Bocchi_the_Roc_bot?start=abc'})
+        self.assertEqual(cf_signin._extract_return_url(body, '@Bocchi_the_Roc_bot'),
+                         'https://t.me/Bocchi_the_Roc_bot?start=abc')
+
+    def test_tg_resolve_is_supported(self):
+        body = json.dumps({
+            'return_url': 'tg://resolve?domain=Bocchi_the_Roc_bot&start=abc',
+        })
+        self.assertEqual(cf_signin._extract_return_url(body, '@Bocchi_the_Roc_bot'),
+                         'tg://resolve?domain=Bocchi_the_Roc_bot&start=abc')
 
 
 class CfConfigTests(unittest.TestCase):
@@ -131,6 +164,126 @@ class CfPayloadTests(unittest.TestCase):
         self.assertEqual(self.b['_cf_last'](), {})
 
 
+class CfProxyTests(unittest.TestCase):
+    """CF 签到出口只传给浏览器，默认行为不变，结束后不改全局设置。"""
+    NODES = [
+        {'id': 'n1', 'name': '香港', 'type': 'socks5', 'host': '1.2.3.4', 'port': '1080'},
+        {'id': 'n2', 'name': '日本', 'type': 'http', 'host': '5.6.7.8', 'port': '8080'},
+    ]
+
+    def setUp(self):
+        self.b = load_backend()
+        self.b['set_setting']('proxy_nodes', json.dumps(self.NODES, ensure_ascii=False))
+        self.b['set_setting']('proxy_active', 'n1')
+
+    def test_default_follows_current_exit(self):
+        self.assertEqual(self.b['cf_proxy_choice'](), 'account')
+        node, label = self.b['cf_proxy_for_run']('a1')
+        self.assertEqual(node['id'], 'n1')
+        self.assertIn('跟随当前出口', label)
+
+    def test_direct_means_local_ip(self):
+        self.b['set_setting']('proxy_cf_node', 'direct')
+        node, label = self.b['cf_proxy_for_run']('a1')
+        self.assertIsNone(node)
+        self.assertIn('本机 IP', label)
+
+    def test_fixed_node_wins_and_does_not_touch_global(self):
+        self.b['set_setting']('proxy_cf_node', 'n2')
+        node, label = self.b['cf_proxy_for_run']('a1')
+        self.assertEqual(node['id'], 'n2')
+        self.assertIn('指定节点', label)
+        self.assertEqual(self.b['proxy_active_id'](), 'n1')  # 全局出口没被改
+
+    def test_missing_fixed_node_fails_loudly(self):
+        self.b['set_setting']('proxy_cf_node', 'gone')
+        with self.assertRaises(ValueError):
+            self.b['cf_proxy_for_run']('a1')
+
+    def test_payload_lists_nodes_without_password(self):
+        payload = self.b['_cf_proxy_payload']()
+        self.assertEqual(payload['choice'], 'account')
+        self.assertTrue(payload['valid'])
+        ids = [item['id'] for item in payload['options']]
+        self.assertEqual(ids, ['account', 'direct', 'n1', 'n2'])
+        self.assertNotIn('pass', json.dumps(payload))
+
+
+class Socks5BridgeTests(unittest.TestCase):
+    """Chrome/Playwright 不支持 SOCKS5 账号密码，本机转发要真的能通。"""
+
+    def test_auth_socks5_is_relayed_to_browser(self):
+        seen = {}
+
+        async def upstream(reader, writer):
+            try:
+                head = await reader.readexactly(2)
+                methods = await reader.readexactly(head[1])
+                assert 2 in methods
+                writer.write(b'\x05\x02')
+                await writer.drain()
+                auth = await reader.readexactly(2)
+                user = await reader.readexactly(auth[1])
+                size = (await reader.readexactly(1))[0]
+                password = await reader.readexactly(size)
+                seen['user'], seen['pass'] = user, password
+                writer.write(b'\x01\x00')
+                await writer.drain()
+                req = await reader.readexactly(4)
+                if req[3] == 3:
+                    size = (await reader.readexactly(1))[0]
+                    host = await reader.readexactly(size)
+                elif req[3] == 1:
+                    host = await reader.readexactly(4)
+                else:
+                    host = await reader.readexactly(16)
+                seen['host'] = host
+                await reader.readexactly(2)
+                writer.write(b'\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00')
+                await writer.drain()
+                data = await reader.read(64)
+                if data:
+                    writer.write(data)
+                    await writer.drain()
+            finally:
+                writer.close()
+
+        async def scenario():
+            server = await asyncio.start_server(upstream, '127.0.0.1', 0)
+            port = server.sockets[0].getsockname()[1]
+            bridge = cf_signin._Socks5Bridge({'host': '127.0.0.1', 'port': port,
+                                              'user': 'u', 'pass': 'p'})
+            await bridge.start()
+            try:
+                reader, writer = await asyncio.open_connection('127.0.0.1', bridge.port)
+                writer.write(b'\x05\x01\x00')
+                await writer.drain()
+                self.assertEqual(await reader.readexactly(2), b'\x05\x00')
+                host = b'example.com'
+                writer.write(b'\x05\x01\x00\x03' + bytes([len(host)]) + host + b'\x00\x50')
+                await writer.drain()
+                reply = await reader.readexactly(10)
+                self.assertEqual(reply[:2], b'\x05\x00')
+                writer.write(b'ping')
+                await writer.drain()
+                self.assertEqual(await reader.readexactly(4), b'ping')
+                writer.close()
+            finally:
+                await bridge.close()
+                server.close()
+                await server.wait_closed()
+
+        asyncio.run(scenario())
+        self.assertEqual((seen.get('user'), seen.get('pass')), (b'u', b'p'))
+        self.assertEqual(seen.get('host'), b'example.com')
+
+
+class CfRefreshWiringTests(unittest.TestCase):
+    def test_worker_really_passes_refresh_callback(self):
+        source = Path(__file__).resolve().parents[1].joinpath('main.py').read_text(encoding='utf-8')
+        assert 'refresh_url=refresh_url' in source
+        assert 'cf_signin._signed_url(runtime.client, target, link, emit)' in source
+
 
 class CfEnvProgressTests(unittest.TestCase):
     def test_parse_percent_and_speed(self):
@@ -155,10 +308,28 @@ class CfEnvProgressTests(unittest.TestCase):
     def test_env_detail_shape(self):
         detail = cf_signin.env_detail()
         for key in ("playwright", "playwright_version", "chromium", "chromium_version",
-                    "chrome_official", "xvfb", "root", "ready"):
+                    "chrome_official", "xvfb", "root", "ready", "arch", "chrome_supported"):
             self.assertIn(key, detail)
         self.assertIsInstance(detail["ready"], bool)
         self.assertIsInstance(detail["chrome_official"], bool)
+        self.assertIn(detail["arch"], ("amd64", "arm64"))
+
+    def test_arm64_reports_supported_but_missing_chrome(self):
+        with patch.object(cf_signin, "arch_name", return_value="arm64"), \
+             patch.object(cf_signin, "chrome_path", return_value=""), \
+             patch.object(cf_signin, "playwright_ready", return_value=True):
+            detail = cf_signin.env_detail()
+            self.assertTrue(detail["chrome_supported"])
+            self.assertFalse(detail["ready"])
+            self.assertTrue(any("没有检测到官方 Chrome" in item for item in detail["problems"]))
+            self.assertFalse(any("只支持 amd64 / arm64" in item for item in detail["problems"]))
+
+    def test_chrome_deb_url_by_arch(self):
+        with patch.object(cf_signin, "arch_name", return_value="amd64"):
+            self.assertEqual(cf_signin.chrome_deb_url(), cf_signin.CHROME_DEB_URL)
+        with patch.object(cf_signin, "arch_name", return_value="arm64"):
+            self.assertEqual(cf_signin.chrome_deb_url(), cf_signin.CHROME_DEB_URL_ARM64)
+            self.assertTrue(cf_signin.CHROME_DEB_URL_ARM64.endswith("_arm64.deb"))
 
     def test_official_chrome_ranks_first(self):
         self.assertIn("google-chrome-stable", cf_signin.CHROME_CANDIDATES[0])
@@ -183,6 +354,73 @@ class CfEnvProgressTests(unittest.TestCase):
         self.assertFalse(cf_signin.chrome_official("/usr/bin/chromium"))
         self.assertFalse(cf_signin.chrome_official(
             "/root/.cache/ms-playwright/chromium-1140/chrome-linux/chrome"))
+
+    def test_apt_candidates_prefer_t64_for_ubuntu_24_04(self):
+        self.assertEqual(cf_signin.apt_package_candidates("libasound2"),
+                         ["libasound2t64", "libasound2"])
+        self.assertEqual(cf_signin.apt_package_candidates("libasound2t64"),
+                         ["libasound2t64"])
+
+    def test_apt_pick_uses_available_t64_or_base(self):
+        with patch.object(cf_signin, "_apt_package_exists", side_effect=lambda name: name.endswith("t64")):
+            self.assertEqual(cf_signin._apt_pick_package("libcups2"), "libcups2t64")
+        with patch.object(cf_signin, "_apt_package_exists", side_effect=lambda name: name == "libcups2"):
+            self.assertEqual(cf_signin._apt_pick_package("libcups2"), "libcups2")
+
+    def test_apt_install_installs_one_package_at_a_time(self):
+        calls = []
+        with patch.object(cf_signin.os, "geteuid", return_value=0), \
+             patch.object(cf_signin, "_apt_package_exists",
+                          side_effect=lambda name: name in ("libasound2t64", "libgbm1")), \
+             patch.object(cf_signin, "_run_step", side_effect=lambda *args, **kwargs: (True, 0)) as step:
+            self.assertTrue(cf_signin._apt_install(["libasound2", "libgbm1"], calls.append))
+        installs = [call.args[0] for call in step.call_args_list
+                    if call.args and call.args[0][:2] == ["apt-get", "install"]]
+        self.assertEqual(len(installs), 2)
+        self.assertEqual([cmd[-1] for cmd in installs], ["libasound2t64", "libgbm1"])
+
+    def test_apt_install_keeps_going_after_one_failure(self):
+        attempted = []
+
+        def run(cmd, *args, **kwargs):
+            if cmd[:2] == ["apt-get", "install"]:
+                attempted.append(cmd[-1])
+                return (cmd[-1] != "libgbm1", 100 if cmd[-1] == "libgbm1" else 0)
+            return True, 0
+
+        with patch.object(cf_signin.os, "geteuid", return_value=0), \
+             patch.object(cf_signin, "_apt_package_exists",
+                          side_effect=lambda name: name in ("libasound2t64", "libgbm1")), \
+             patch.object(cf_signin, "_run_step", side_effect=run):
+            self.assertFalse(cf_signin._apt_install(["libasound2", "libgbm1"], lambda message: None))
+        self.assertEqual(attempted, ["libasound2t64", "libgbm1"])
+
+    def test_ldd_missing_parser(self):
+        text = ("\tlinux-vdso.so.1 (0x00007fff)\n"
+                "\tlibasound.so.2 => not found\n"
+                "\tlibnss3.so => /usr/lib/x86_64-linux-gnu/libnss3.so (0x00007f)\n"
+                "\tlibgbm.so.1 => not found\n")
+        self.assertEqual(cf_signin.parse_ldd_missing(text),
+                         ["libasound.so.2", "libgbm.so.1"])
+
+    def test_env_detail_reports_missing_chrome_libs(self):
+        with patch.object(cf_signin, "chrome_path", return_value="/opt/google/chrome/chrome"),              patch.object(cf_signin, "chrome_missing_libs", return_value=["libasound.so.2"]),              patch.object(cf_signin, "playwright_ready", return_value=True),              patch.object(cf_signin, "arch_name", return_value="amd64"):
+            detail = cf_signin.env_detail()
+        self.assertEqual(detail["chrome_missing_libs"], ["libasound.so.2"])
+        self.assertFalse(detail["ready"])
+        self.assertTrue(any("Chrome 缺系统库" in item for item in detail["problems"]))
+
+    def test_chrome_stderr_tail_filters_and_redacts(self):
+        path = Path(tempfile.mkdtemp()) / "chrome.err"
+        path.write_text(
+            "benign line\n"
+            "[ERROR:gpu_init.cc] Failed to create GL context\n"
+            "url https://example.test/app?tgWebAppData=secret123&x=1\n",
+            encoding="utf-8")
+        tail = cf_signin._chrome_stderr_tail(str(path))
+        self.assertIn("gpu_init", tail)
+        self.assertNotIn("secret123", tail)
+        self.assertNotIn("benign line", tail)
 
 
 class CfEnvJobTests(unittest.TestCase):
@@ -604,10 +842,13 @@ class CfScheduleTickTests(unittest.TestCase):
                   started=int(_time.time()) - 999, forced=forced)
         self.assertTrue(forced and '强制收尾' in forced[0])
 
-    def test_hard_timeout_is_five_minutes(self):
+    def test_budget_is_split_for_prepare_browser_and_grace(self):
         b = load_backend()
-        self.assertEqual(b['CF_RUN_TIMEOUT'], 300)
-        self.assertEqual(b['CF_HARD_TIMEOUT'], 300)
+        self.assertEqual(b['CF_PREPARE_TIMEOUT'], 60)
+        self.assertEqual(b['CF_RUN_TIMEOUT'], 360)
+        self.assertEqual(b['CF_HARD_TIMEOUT'], 450)
+        self.assertEqual(cf_signin.CF_NATIVE_TIMEOUT, 150)
+        self.assertEqual(cf_signin.CF_FALLBACK_TIMEOUT, 180)
         self.assertNotIn('CF_QUEUE_WAIT', b)
 
     def test_two_failures_give_up_for_today(self):
@@ -620,13 +861,343 @@ class CfScheduleTickTests(unittest.TestCase):
         self.assertEqual(self.started, [])
 
 
-class GlArgsTests(unittest.TestCase):
-    """Xvfb 里 Chrome 默认拿不到 WebGL，Turnstile 会因此永远过不去。"""
+class TurnstileCdpTests(unittest.TestCase):
+    """closed shadow root 里的 Turnstile，page.frames 看不见，CDP pierce 要能拿到。"""
 
-    def test_gl_args_enable_software_webgl(self):
-        self.assertIn('--use-gl=angle', cf_signin.GL_ARGS)
-        self.assertIn('--use-angle=swiftshader', cf_signin.GL_ARGS)
-        self.assertIn('--enable-unsafe-swiftshader', cf_signin.GL_ARGS)
+    def test_cdp_pierce_finds_iframe_inside_shadow_root(self):
+        session = SimpleNamespace(
+            send=AsyncMock(side_effect=[
+                {"root": {"nodeName": "DOCUMENT", "children": [{"nodeName": "DIV", "shadowRoots": [
+                    {"nodeName": "SHADOW_ROOT", "children": [{
+                        "nodeName": "IFRAME", "nodeId": 7,
+                        "attributes": ["src", "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/x"],
+                    }]},
+                ]}]}},
+                {},
+                {"model": {"border": [100, 200, 300, 200, 300, 260, 100, 260]}},
+            ]),
+            detach=AsyncMock(),
+        )
+        context = SimpleNamespace(new_cdp_session=AsyncMock(return_value=session))
+        page = SimpleNamespace(context=context)
+        box = asyncio.run(cf_signin._turnstile_box_via_cdp(page))
+        self.assertEqual(box, {"x": 100, "y": 200, "width": 200, "height": 60})
+        session.detach.assert_awaited_once()
+
+    def test_portal_button_is_clicked_before_waiting_for_widget(self):
+        logs = []
+        page = SimpleNamespace(
+            evaluate=AsyncMock(side_effect=[
+                {"labels": ["开始验证"], "hint": True},
+                None,
+                {"x": 300, "y": 400},
+            ]),
+            mouse=SimpleNamespace(move=AsyncMock(), click=AsyncMock()),
+        )
+        clicked = asyncio.run(cf_signin._click_verify_portal(page, logs.append))
+        self.assertTrue(clicked)
+        page.mouse.click.assert_awaited_once_with(300, 400)
+        self.assertTrue(any("先点「开始验证」" in line for line in logs))
+
+    def test_single_checkin_button_is_not_mistaken_for_verify_portal(self):
+        page = SimpleNamespace(
+            evaluate=AsyncMock(side_effect=[
+                {"labels": ["立即签到"], "hint": True},
+                False,
+            ]),
+            mouse=SimpleNamespace(move=AsyncMock(), click=AsyncMock()),
+        )
+        clicked = asyncio.run(cf_signin._click_verify_portal(page, lambda message: None))
+        self.assertFalse(clicked)
+        page.mouse.click.assert_not_awaited()
+
+
+class TurnstileClickTests(unittest.TestCase):
+    """Playwright 兜底必须说清为什么没点勾选框，并且不能无限重试。"""
+
+    def test_no_iframe_logs_instead_of_silent(self):
+        locator = SimpleNamespace(count=AsyncMock(return_value=0))
+        page = SimpleNamespace(frames=[], locator=lambda selector: locator)
+        logs = []
+        clicked = asyncio.run(cf_signin._click_turnstile(page, logs.append))
+        self.assertFalse(clicked)
+        self.assertTrue(any('没找到 Turnstile iframe' in message for message in logs))
+
+    def test_click_attempts_are_capped_at_three(self):
+        page = object()
+        click = AsyncMock(return_value=False)
+        with patch.object(cf_signin, '_turnstile_state', AsyncMock(return_value=('none', ''))),              patch.object(cf_signin, '_confirm_enabled', AsyncMock(return_value=False)),              patch.object(cf_signin, '_any_confirm_button', AsyncMock(return_value=('', None))),              patch.object(cf_signin, '_click_turnstile', click),              patch.object(cf_signin.asyncio, 'sleep', AsyncMock()):
+            ready = asyncio.run(cf_signin._wait_confirm_ready(
+                page, {'confirm': '立即签到'}, lambda message: None,
+                timeout=0.05, click_after=0, min_none=99, need_button=True))
+        self.assertFalse(ready)
+        self.assertEqual(click.await_count, 3)
+
+
+class CfBudgetTests(unittest.TestCase):
+    """阶段预算：原生已验证时跳过重复等待，预算耗尽时明确停在当前步骤。"""
+
+    def test_budget_timeout_is_capped_by_deadline(self):
+        deadline = time.monotonic() + 35
+        self.assertLessEqual(cf_signin._budget_timeout(deadline, 90), 35)
+        self.assertEqual(cf_signin._budget_timeout(None, 90), 90)
+
+    def test_page_goto_is_capped_by_stage_budget(self):
+        page = SimpleNamespace(goto=AsyncMock(), on=lambda *args: None,
+                               wait_for_timeout=AsyncMock())
+        target = {'flow': 'wait_result', 'steps': [{'type': 'wait_result'}],
+                  'success_kw': '签到成功'}
+        with patch.object(cf_signin, '_scroll_to_top', AsyncMock()),              patch.object(cf_signin, '_page_text', AsyncMock(return_value='签到成功')),              patch.object(cf_signin, '_hit_success', return_value=True):
+            asyncio.run(cf_signin._drive_page(
+                page, 'https://example.test/app', target, lambda message: None,
+                None, [], navigate=True, deadline=time.monotonic() + 5))
+        timeout = page.goto.call_args.kwargs['timeout']
+        self.assertGreaterEqual(timeout, 1000)
+        self.assertLessEqual(timeout, 5000)
+
+    def test_drive_page_skips_first_wait_after_native_verification(self):
+        page = SimpleNamespace(on=lambda *args: None, wait_for_timeout=AsyncMock())
+        target = {'flow': 'wait_cf|wait_result',
+                  'steps': [{'type': 'wait_cf'}, {'type': 'wait_result'}],
+                  'success_kw': '签到成功'}
+        wait_result = AsyncMock(return_value='签到成功')
+        with patch.object(cf_signin, '_step_wait_cf', AsyncMock(side_effect=AssertionError('不应重复等验证'))),              patch.object(cf_signin, '_step_wait_result', wait_result),              patch.object(cf_signin, '_page_text', AsyncMock(return_value='页面')),              patch.object(cf_signin, '_hit_success', lambda text, row: text == '签到成功'):
+            result = asyncio.run(cf_signin._drive_page(
+                page, '', target, lambda message: None, None, [],
+                navigate=False, deadline=time.monotonic() + 5, skip_first_wait_cf=True))
+        self.assertTrue(result['ok'])
+        self.assertEqual(wait_result.await_count, 1)
+
+    def test_drive_page_does_not_skip_wait_cf_after_click(self):
+        """乐队是 click → wait_cf → wait_result；点击后的人机验证不能跳。"""
+        page = SimpleNamespace(on=lambda *args: None, wait_for_timeout=AsyncMock())
+        target = {'flow': 'click:签到|wait_cf|wait_result',
+                  'steps': [{'type': 'click', 'text': '签到'}, {'type': 'wait_cf'},
+                            {'type': 'wait_result'}],
+                  'success_kw': '签到成功'}
+        wait_cf = AsyncMock(return_value='页面')
+        wait_result = AsyncMock(return_value='签到成功')
+        with patch.object(cf_signin, '_step_click', AsyncMock(return_value='页面')),              patch.object(cf_signin, '_step_wait_cf', wait_cf),              patch.object(cf_signin, '_step_wait_result', wait_result),              patch.object(cf_signin, '_page_text', AsyncMock(return_value='页面')),              patch.object(cf_signin, '_hit_success', lambda text, row: text == '签到成功'):
+            result = asyncio.run(cf_signin._drive_page(
+                page, '', target, lambda message: None, None, [],
+                navigate=False, deadline=time.monotonic() + 5, skip_first_wait_cf=True))
+        self.assertTrue(result['ok'])
+        self.assertEqual(wait_cf.await_count, 1)
+        self.assertEqual(wait_result.await_count, 1)
+
+    def test_timeout_capture_keeps_one_shot(self):
+        page = SimpleNamespace(screenshot=AsyncMock())
+        state = {'page': page, 'shot_dir': tempfile.mkdtemp(), 'shots': []}
+        name = asyncio.run(cf_signin.capture_timeout(state))
+        self.assertTrue(name.endswith('-timeout.png'))
+        self.assertEqual(state['timeout_shot'], name)
+        self.assertEqual(state['shots'], [name])
+
+    def test_timeout_capture_falls_back_to_x11_when_page_hung(self):
+        page = SimpleNamespace(screenshot=AsyncMock(side_effect=RuntimeError('cdp hung')))
+        state = {'page': page, 'shot_dir': tempfile.mkdtemp(), 'shots': [], 'display': ':99'}
+        with patch.object(cf_signin, '_x11_shot', return_value='cf-x11.png') as x11:
+            name = asyncio.run(cf_signin.capture_timeout(state))
+        self.assertEqual(name, 'cf-x11.png')
+        self.assertEqual(state['timeout_shot'], 'cf-x11.png')
+        self.assertEqual(state['shots'], ['cf-x11.png'])
+        x11.assert_called_once()
+
+    def test_needs_cf_is_driven_by_the_flow(self):
+        self.assertTrue(cf_signin.needs_cf({'flow': 'wait_cf|click:立即签到|wait_result'}))
+        holivator = {item['key']: item['target'] for item in cf_signin.PRESETS}['holivator']
+        self.assertFalse(cf_signin.needs_cf(holivator))
+
+    def test_no_cf_flow_skips_native_turnstile_stage(self):
+        """没有 wait_cf 的流程不能被原生 Chrome/Turnstile 前置劫持。"""
+        context = SimpleNamespace(
+            set_default_timeout=Mock(),
+            add_init_script=AsyncMock(),
+            new_page=AsyncMock(return_value=object()),
+            close=AsyncMock(),
+        )
+        browser = SimpleNamespace(
+            new_context=AsyncMock(return_value=context),
+            close=AsyncMock(),
+        )
+        pw = SimpleNamespace(chromium=SimpleNamespace(launch=AsyncMock(return_value=browser)))
+        target = {'flow': 'click:签到|wait_result',
+                  'steps': [{'type': 'click', 'text': '签到'}, {'type': 'wait_result'}],
+                  'success_kw': '签到成功'}
+        native = AsyncMock(side_effect=AssertionError('不应启动原生 Turnstile 阶段'))
+        drive = AsyncMock(return_value={'ok': True})
+        with patch.object(cf_signin, '_run_native', native), \
+             patch.object(cf_signin, '_drive_page', drive), \
+             patch.object(cf_signin, '_refresh_address', AsyncMock(return_value='')):
+            result = asyncio.run(cf_signin._run_browser_session(
+                pw, '/usr/bin/google-chrome', ':99', False, 'https://example.test/app',
+                target, None, False, lambda message: None, None, [], None, None))
+        self.assertTrue(result['ok'])
+        native.assert_not_awaited()
+        drive.assert_awaited_once()
+
+    def test_login_wall_fails_fast_instead_of_reloading(self):
+        page = SimpleNamespace(goto=AsyncMock(), on=lambda *args: None,
+                               wait_for_timeout=AsyncMock())
+        target = {'flow': 'click:签到|wait_result',
+                  'steps': [{'type': 'click', 'text': '签到'}, {'type': 'wait_result'}],
+                  'confirm': '签到', 'success_kw': '签到成功'}
+        with patch.object(cf_signin, '_page_text', AsyncMock(return_value='登录/注册 用户中心')), \
+             patch.object(cf_signin, '_confirm_enabled', AsyncMock(return_value=False)), \
+             patch.object(cf_signin, '_any_confirm_button', AsyncMock(return_value=('', None))):
+            with self.assertRaises(cf_signin.LoginRequired):
+                asyncio.run(cf_signin._drive_page(
+                    page, 'https://example.test/app', target, lambda message: None,
+                    None, [], navigate=True, deadline=time.monotonic() + 5))
+        self.assertEqual(page.goto.await_count, 1)
+
+    def test_default_template_skips_login_click_when_already_logged_in(self):
+        """账号已绑定、页面直接有签到按钮时，默认模板不应因为找不到登录按钮而失败。"""
+        page = SimpleNamespace(goto=AsyncMock(), on=lambda *args: None,
+                               wait_for_timeout=AsyncMock())
+        target = {'flow': 'click:登录/注册|click:签到|wait_result',
+                  'steps': [{'type': 'click', 'text': '登录/注册'},
+                            {'type': 'click', 'text': '签到'},
+                            {'type': 'wait_result', 'text': ''}],
+                  'confirm': '签到', 'success_kw': '签到成功'}
+        click = AsyncMock(return_value='签到成功')
+        with patch.object(cf_signin, '_page_text', AsyncMock(return_value='用户中心 签到')), \
+             patch.object(cf_signin, '_confirm_enabled', AsyncMock(return_value=True)), \
+             patch.object(cf_signin, '_any_confirm_button', AsyncMock(return_value=('签到', object()))), \
+             patch.object(cf_signin, '_step_click', click):
+            result = asyncio.run(cf_signin._drive_page(
+                page, 'https://example.test/app', target, lambda message: None,
+                None, [], navigate=True, deadline=time.monotonic() + 5))
+        self.assertTrue(result['ok'])
+        self.assertEqual([call.args[2] for call in click.await_args_list], ['签到'])
+
+    def test_login_wall_allows_first_step_login_click(self):
+        """登录/注册就是一键登录时，先让流程点它，不能提前判登录墙。"""
+        page = SimpleNamespace(goto=AsyncMock(), on=lambda *args: None,
+                               wait_for_timeout=AsyncMock())
+        target = {'flow': 'click:登录/注册|click:签到|wait_result',
+                  'steps': [{'type': 'click', 'text': '登录/注册'},
+                            {'type': 'click', 'text': '签到'},
+                            {'type': 'wait_result', 'text': ''}],
+                  'confirm': '签到', 'success_kw': '签到成功'}
+        click = AsyncMock(side_effect=['用户中心 签到', '签到成功'])
+        with patch.object(cf_signin, '_page_text', AsyncMock(return_value='登录/注册 用户中心')), \
+             patch.object(cf_signin, '_confirm_enabled', AsyncMock(return_value=False)), \
+             patch.object(cf_signin, '_any_confirm_button', AsyncMock(return_value=('', None))), \
+             patch.object(cf_signin, '_step_click', click):
+            result = asyncio.run(cf_signin._drive_page(
+                page, 'https://example.test/app', target, lambda message: None,
+                None, [], navigate=True, deadline=time.monotonic() + 5))
+        self.assertTrue(result['ok'])
+        self.assertEqual([call.args[2] for call in click.await_args_list], ['登录/注册', '签到'])
+
+    def test_login_wall_still_fails_after_login_click(self):
+        """点了登录/注册还停在登录墙，仍然报 LoginRequired，不能误判成功。"""
+        page = SimpleNamespace(goto=AsyncMock(), on=lambda *args: None,
+                               wait_for_timeout=AsyncMock())
+        target = {'flow': 'click:登录/注册|click:签到|wait_result',
+                  'steps': [{'type': 'click', 'text': '登录/注册'},
+                            {'type': 'click', 'text': '签到'},
+                            {'type': 'wait_result', 'text': ''}],
+                  'confirm': '签到', 'success_kw': '签到成功'}
+        click = AsyncMock(return_value='登录/注册 请先登录')
+        with patch.object(cf_signin, '_page_text', AsyncMock(return_value='登录/注册 用户中心')), \
+             patch.object(cf_signin, '_confirm_enabled', AsyncMock(return_value=False)), \
+             patch.object(cf_signin, '_any_confirm_button', AsyncMock(return_value=('', None))), \
+             patch.object(cf_signin, '_step_click', click):
+            with self.assertRaises(cf_signin.LoginRequired):
+                asyncio.run(cf_signin._drive_page(
+                    page, 'https://example.test/app', target, lambda message: None,
+                    None, [], navigate=True, deadline=time.monotonic() + 5))
+        self.assertEqual(click.await_count, 1)
+
+    def test_auto_flow_does_not_scan_buttons_while_waiting_for_cf(self):
+        """月饼是 wait_cf|wait_result 自动签到，没有按钮，不能在等待时反复扫按钮。"""
+        page = object()
+        with patch.object(cf_signin, '_turnstile_state', AsyncMock(return_value=('none', ''))),              patch.object(cf_signin, '_confirm_enabled', AsyncMock(side_effect=AssertionError('不应扫按钮'))),              patch.object(cf_signin, '_any_confirm_button', AsyncMock(side_effect=AssertionError('不应扫按钮'))):
+            ready = asyncio.run(cf_signin._wait_confirm_ready(
+                page, {'confirm': '立即签到'}, lambda message: None,
+                timeout=0.2, min_none=0, need_button=False))
+        self.assertTrue(ready)
+
+    def test_drive_page_stops_before_step_when_budget_is_gone(self):
+        page = SimpleNamespace(on=lambda *args: None, wait_for_timeout=AsyncMock())
+        target = {'flow': 'wait_cf',
+                  'steps': [{'type': 'wait_cf'}],
+                  'success_kw': '签到成功'}
+        with patch.object(cf_signin, '_page_text', AsyncMock(return_value='页面')):
+            with self.assertRaises(TimeoutError):
+                asyncio.run(cf_signin._drive_page(
+                    page, '', target, lambda message: None, None, [],
+                    navigate=False, deadline=time.monotonic() - 1))
+
+
+class CfForceStopTests(unittest.TestCase):
+    """被强制收尾也要留一条命中，标清阶段和已用秒数，不能只剩一条空白任务。"""
+
+    def test_force_stop_writes_phase_and_elapsed_hit_once(self):
+        b = load_backend()
+        job = b['_cf_run_state']()
+        job.update({'running': True, 'id': 't1', 'dry': False, 'started': int(time.time()) - 12,
+                    'phase': '等签到结果', 'text': '', 'shots': ['cf-timeout.png'],
+                    'url': 'https://example.test/mini', 'hit_written': False,
+                    'target': {'id': 't1', 'name': '乐队', 'bot': '@Bocchi_the_Roc_bot'},
+                    'runtime': None})
+        calls = []
+        with patch.dict(b, {'add_hit': lambda *args, **kwargs: calls.append((args, kwargs))}),              patch.object(cf_signin, 'sweep_stale_chrome', lambda: None):
+            b['_cf_force_stop']('超过 300 秒没结束')
+            b['_cf_force_stop']('再次调用')
+        self.assertEqual(len(calls), 1)
+        args, kwargs = calls[0]
+        self.assertEqual(args[0], 'signin')
+        self.assertEqual(args[1], False)
+        self.assertIn('超时', kwargs['content'])
+        self.assertEqual(kwargs['detail']['phase'], '等签到结果')
+        self.assertGreaterEqual(kwargs['detail']['elapsed'], 12)
+        self.assertEqual(kwargs['detail']['shots'], ['cf-timeout.png'])
+        self.assertTrue(job['hit_written'])
+
+
+class ScrollIntoViewTests(unittest.TestCase):
+    """按钮可能在页面顶部也可能在底部，统一按按钮自身位置滚动，不能写死回顶部。"""
+
+    def test_scrolls_target_button_into_view(self):
+        button = SimpleNamespace(scroll_into_view_if_needed=AsyncMock())
+        self.assertTrue(asyncio.run(cf_signin._scroll_into_view(button)))
+        button.scroll_into_view_if_needed.assert_awaited_once()
+
+    def test_falls_back_to_dom_scroll_into_view(self):
+        button = SimpleNamespace(
+            scroll_into_view_if_needed=AsyncMock(side_effect=RuntimeError('not scrollable')),
+            evaluate=AsyncMock(return_value=None),
+        )
+        self.assertTrue(asyncio.run(cf_signin._scroll_into_view(button)))
+        button.evaluate.assert_awaited_once()
+
+    def test_scroll_failure_does_not_break_signin(self):
+        button = SimpleNamespace(
+            scroll_into_view_if_needed=AsyncMock(side_effect=RuntimeError('closed')),
+            evaluate=AsyncMock(side_effect=RuntimeError('closed')),
+        )
+        self.assertFalse(asyncio.run(cf_signin._scroll_into_view(button)))
+
+
+class Python38CompatTests(unittest.TestCase):
+    """线上 venv 是 Python 3.8，不能用 asyncio.to_thread。"""
+
+    def test_cf_signin_does_not_require_asyncio_to_thread(self):
+        source = Path('cf_signin.py').read_text(encoding='utf-8')
+        self.assertNotIn('asyncio.to_thread', source)
+
+
+class GlArgsTests(unittest.TestCase):
+    """启动参数不再强制 SwiftShader，避免 renderer 暴露软件渲染特征。"""
+
+    def test_gl_args_do_not_force_software_webgl(self):
+        self.assertEqual(cf_signin.GL_ARGS, [])
+        self.assertNotIn('--use-gl=angle', cf_signin.GL_ARGS)
+        self.assertNotIn('--use-angle=swiftshader', cf_signin.GL_ARGS)
+        self.assertNotIn('--enable-unsafe-swiftshader', cf_signin.GL_ARGS)
 
     def test_both_launch_paths_use_gl_args(self):
         source = Path('cf_signin.py').read_text(encoding='utf-8')
@@ -727,7 +1298,8 @@ class ClearanceTests(unittest.TestCase):
     def test_waits_before_clicking_confirm(self):
         source = Path('cf_signin.py').read_text(encoding='utf-8')
         self.assertIn('if not await _clearance_value(page):', source)
-        self.assertIn('await _wait_clearance(page, log, timeout=30)', source)
+        self.assertIn('await _wait_clearance(page, log, timeout=wait)', source)
+        self.assertIn('wait = 90 if target.get("_need_clearance") else 60', source)
 
 
 class NoFakePassTests(unittest.TestCase):
@@ -774,8 +1346,8 @@ class NoFakePassTests(unittest.TestCase):
 
     def test_clearance_target_refuses_to_click(self):
         source = Path('cf_signin.py').read_text(encoding='utf-8')
-        self.assertIn('if target.get("_need_clearance"):', source)
-        self.assertIn('等了 120 秒没拿到', source)
+        self.assertIn('_needs_clearance_before_click', source)
+        self.assertIn('先别点签到', source)
 
 
 class AutoSignTests(unittest.TestCase):
@@ -794,6 +1366,31 @@ class AutoSignTests(unittest.TestCase):
         self.assertIn('moonkk', presets)
         self.assertEqual(presets['moonkk']['bot'], '@Moonkkbot')
         self.assertTrue(presets['moonkk']['auto_sign'])
+
+    def test_legacy_holivator_target_upgraded_on_load(self):
+        """旧版已保存的默认流程在读取时补上登录步骤，老用户不用重套模板。"""
+        rows = cf_signin.load_targets(json.dumps([{
+            'name': '假日飞行中心', 'bot': '@holivator_bot',
+            'flow': 'click:签到|wait_result',
+            'steps': [{'type': 'click', 'text': '签到'},
+                      {'type': 'wait_result', 'text': ''}],
+            'confirm': '签到', 'success_kw': '签到成功'}]))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['flow'], 'click:登录/注册|click:签到|wait_result')
+        self.assertEqual([step['text'] for step in rows[0]['steps'] if step['type'] == 'click'],
+                         ['登录/注册', '签到'])
+
+    def test_holivator_preset(self):
+        presets = {item['key']: item['target'] for item in cf_signin.PRESETS}
+        self.assertIn('holivator', presets)
+        target = presets['holivator']
+        self.assertEqual(target['bot'], '@holivator_bot')
+        self.assertEqual(target['btn_kw'], '打开 Mini App')
+        self.assertEqual(target['flow'], 'click:登录/注册|click:签到|wait_result')
+        self.assertEqual([step['text'] for step in target['steps'] if step['type'] == 'click'],
+                         ['登录/注册', '签到'])
+        self.assertFalse(target['auto_sign'])
+        self.assertNotIn('wait_cf', target['flow'])
 
     def test_api_post_filter(self):
         def req(method, url, kind='xhr'):
@@ -901,6 +1498,70 @@ class FlowTests(unittest.TestCase):
         steps = cf_signin.parse_flow({'flow': '验证|点：立即签到|等结果'})
         self.assertEqual(steps, [('wait_cf', ''), ('click', '立即签到'), ('wait_result', '')])
 
+    def test_follow_return_url_step(self):
+        steps = cf_signin.parse_flow({'flow': 'wait_cf|click:完成验证|follow_return_url'})
+        self.assertEqual([name for name, _ in steps],
+                         ['wait_cf', 'click', 'follow_return_url'])
+        self.assertEqual(cf_signin.flow_text({'flow': 'follow_return_url'}), '回机器人')
+
+    def test_extract_return_url(self):
+        body = '{"ok":true,"return_url":"https://t.me/XGFree_bot?start=tv_abc123"}'
+        self.assertEqual(cf_signin._extract_return_url(body),
+                         'https://t.me/XGFree_bot?start=tv_abc123')
+        self.assertEqual(cf_signin._return_target(
+            'https://t.me/XGFree_bot?start=tv_abc123'), ('@XGFree_bot', 'tv_abc123'))
+
+    def test_follow_return_step_calls_telegram(self):
+        import asyncio
+        called = []
+
+        async def follow(url):
+            called.append(url)
+            return '签到成功'
+
+        async def go():
+            return await cf_signin._step_follow_return_url(
+                {'return_url': 'https://t.me/XGFree_bot?start=tv_abc123'},
+                follow, {'success_kw': '签到成功'}, lambda _msg: None)
+
+        self.assertEqual(asyncio.run(go()), '签到成功')
+        self.assertEqual(called, ['https://t.me/XGFree_bot?start=tv_abc123'])
+
+    def test_follow_return_sends_start_and_reads_new_reply(self):
+        import asyncio
+
+        class Msg:
+            def __init__(self, mid, text, out=False):
+                self.id, self.raw_text, self.out = mid, text, out
+
+        class FakeClient:
+            def __init__(self):
+                self.sent = []
+                self.polls = 0
+
+            async def get_entity(self, name):
+                self.entity = name
+                return name
+
+            async def get_messages(self, entity, limit=10):
+                self.polls += 1
+                if self.polls == 1:
+                    return [Msg(1, '旧消息')]
+                return [Msg(2, '✅ 签到成功，明天再来')]
+
+            async def send_message(self, entity, text):
+                self.sent.append((entity, text))
+
+        client = FakeClient()
+        target = {'bot': '@XGFree_bot', 'success_kw': '签到成功'}
+        with patch.object(cf_signin.asyncio, 'sleep', AsyncMock()):
+            text = asyncio.run(cf_signin._follow_return_url(
+                client, target, 'https://t.me/XGFree_bot?start=tv_abc123',
+                lambda _msg: None))
+        self.assertEqual(client.entity, '@XGFree_bot')
+        self.assertEqual(client.sent, [('@XGFree_bot', '/start tv_abc123')])
+        self.assertIn('签到成功', text)
+
     def test_flow_text_is_readable(self):
         self.assertEqual(cf_signin.flow_text(cf_signin.PRESETS[1]['target']),
                          '点「签到」 → 等人机验证 → 等签到结果')
@@ -918,6 +1579,14 @@ class StepListTests(unittest.TestCase):
             {'type': 'wait_cf'}, {'type': 'wait_result'}]})
         self.assertEqual([s['type'] for s in row['steps']], ['wait_cf', 'wait_result'])
         self.assertEqual(row['flow'], 'wait_cf|wait_result')
+
+    def test_follow_return_step_round_trips(self):
+        row = cf_signin.normalize_target({'bot': '@XGFree_bot', 'steps': [
+            {'type': 'wait_cf'}, {'type': 'click', 'text': '完成验证'},
+            {'type': 'follow_return_url'}]})
+        self.assertEqual([s['type'] for s in row['steps']],
+                         ['wait_cf', 'click', 'follow_return_url'])
+        self.assertEqual(row['flow'], 'wait_cf|click:完成验证|follow_return_url')
 
     def test_order_is_kept(self):
         row = cf_signin.normalize_target({'bot': '@Bocchi_the_Roc_bot', 'steps': [
@@ -948,7 +1617,93 @@ class StepListTests(unittest.TestCase):
     def test_presets_have_steps(self):
         for item in cf_signin.PRESETS:
             self.assertTrue(item['target'].get('steps'), item['key'])
-            self.assertTrue(item['target']['steps'][-1]['type'] == 'wait_result', item['key'])
+            self.assertIn(item['target']['steps'][-1]['type'],
+                          ('wait_result', 'follow_return_url'), item['key'])
+
+
+class ButtonChainTests(unittest.TestCase):
+    """点完第一个面板按钮后，bot 又回一个新面板时的按钮链。"""
+
+    def test_default_uses_single_btn_kw(self):
+        self.assertEqual(cf_signin._button_stages({'btn_kw': '签到,小程序签到'}),
+                         [['签到', '小程序签到']])
+        self.assertEqual(cf_signin._button_stages({'btn_kw': '签到'}), [['签到']])
+
+    def test_chain_is_ordered_and_supports_aliases(self):
+        stages = cf_signin._button_stages({'btn_kw': '签到', 'btn_chain': '签到 > 开始验证|立即验证'})
+        self.assertEqual(stages, [['签到'], ['开始验证', '立即验证']])
+
+    def test_single_second_stage_prepends_btn_kw(self):
+        self.assertEqual(cf_signin._button_stages({'btn_kw': '签到', 'btn_chain': '开始验证'}),
+                         [['签到'], ['开始验证']])
+        self.assertEqual(cf_signin._button_stages({'btn_kw': '签到', 'btn_chain': '签到|每日签到'}),
+                         [['签到', '每日签到']])
+
+    def test_chain_round_trips_in_target(self):
+        row = cf_signin.normalize_target({'bot': '@XGFree_bot', 'btn_chain': '签到 > 开始验证'})
+        self.assertEqual(row['btn_chain'], '签到 > 开始验证')
+
+    def test_xgf_preset(self):
+        presets = {item['key']: item['target'] for item in cf_signin.PRESETS}
+        self.assertIn('xgf', presets)
+        target = presets['xgf']
+        self.assertEqual(target['name'], '常温西瓜')
+        self.assertEqual(target['bot'], '@XGFree_bot')
+        self.assertEqual(target['btn_chain'], '签到 > 开始验证')
+        self.assertEqual([s['type'] for s in target['steps']],
+                         ['wait_cf', 'click', 'follow_return_url'])
+        self.assertEqual(target['steps'][1]['text'], '完成验证')
+
+    def test_click_chain_uses_new_panel_button(self):
+        import asyncio
+
+        class FakeButton:
+            def __init__(self, text):
+                self.text = text
+                self.type = 'callback'
+
+        class FakeMessage:
+            def __init__(self, mid, text, labels):
+                self.id = mid
+                self.raw_text = text
+                self.reply_markup = SimpleNamespace(
+                    rows=[SimpleNamespace(buttons=[FakeButton(label) for label in labels])])
+
+        class FakeClient:
+            def __init__(self):
+                self.messages = [
+                    FakeMessage(2, '用户功能 服务器 签到', ['签到']),
+                    FakeMessage(3, '请点击下方按钮完成安全验证', ['开始验证']),
+                ]
+
+            async def get_entity(self, _bot):
+                return object()
+
+            async def send_message(self, _entity, _cmd):
+                return FakeMessage(1, '面板', [])
+
+            async def get_messages(self, _entity, limit=15):
+                return self.messages
+
+        clicked = []
+
+        async def fake_click(_message, _button, label):
+            clicked.append(label)
+            if label == '签到':
+                return SimpleNamespace(url='', message='请点击下方按钮完成安全验证')
+            return SimpleNamespace(url='https://mini.example/x', message='')
+
+        async def go():
+            with patch.object(cf_signin, '_click_button', fake_click), \
+                 patch.object(cf_signin.asyncio, 'sleep', AsyncMock()):
+                return await cf_signin._find_webapp_button(
+                    FakeClient(), {'bot': '@XGFree_bot', 'start_cmd': '/start',
+                                   'btn_kw': '签到', 'btn_chain': '签到 > 开始验证',
+                                   'success_kw': '签到成功'}, lambda *_: None)
+
+        result = asyncio.run(go())
+        self.assertEqual(clicked, ['签到', '开始验证'])
+        self.assertEqual(result['url'], 'https://mini.example/x')
 
 
 class CfShotRouteTests(unittest.TestCase):
@@ -982,3 +1737,40 @@ class ShotPruneTests(unittest.TestCase):
             left = sorted(p.name for p in pathlib.Path(tmp).glob('*.png'))
         self.assertEqual(removed, 2)
         self.assertEqual(left, ['cf-20261201-091500-1-open.png'])
+
+
+
+class CfAiSuggestionTests(unittest.TestCase):
+    def test_only_safe_fields_can_be_written(self):
+        self.assertTrue(cf_signin.ai_suggestion_ok('btn_kw', '签到'))
+        self.assertTrue(cf_signin.ai_suggestion_ok('auto_sign', True))
+        self.assertTrue(cf_signin.ai_suggestion_ok('run_at', '08:30'))
+        self.assertFalse(cf_signin.ai_suggestion_ok('bot', '@other'))
+        self.assertFalse(cf_signin.ai_suggestion_ok('steps', []))
+        self.assertFalse(cf_signin.ai_suggestion_ok('run_at', '8:30'))
+        self.assertFalse(cf_signin.ai_suggestion_ok('auto_sign', 'yes'))
+
+
+class FollowReturnWiringTests(unittest.TestCase):
+    """Issue #12：主程序必须把「回机器人」回调真正传给浏览器流程。"""
+
+    def setUp(self):
+        self.source = (Path(__file__).resolve().parents[1] / 'main.py').read_text(encoding='utf-8')
+
+    def test_run_browser_accepts_follow_return(self):
+        import inspect
+        self.assertIn('follow_return', inspect.signature(cf_signin.run_browser).parameters)
+
+    def test_cf_worker_wires_callback_into_run_browser(self):
+        start = self.source.index('async def _cf_run_worker')
+        end = self.source.index('\ndef ', start + 10)
+        block = self.source[start:end]
+        self.assertIn('async def follow_return(return_url)', block)
+        self.assertIn('cf_signin._follow_return_url(runtime.client, target, return_url, emit)', block)
+        self.assertIn('follow_return=follow_return', block)
+
+    def test_missing_callback_still_raises_actionable_error(self):
+        import asyncio
+        with self.assertRaises(RuntimeError) as cm:
+            asyncio.run(cf_signin._step_follow_return_url({}, None, '@bot', lambda *_: None))
+        self.assertIn('回调', str(cm.exception))

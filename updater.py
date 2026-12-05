@@ -30,9 +30,15 @@ import urllib.request
 import uuid
 from pathlib import Path, PurePosixPath
 
+import diagnostics
+
 REPO = "MakkaPakka518/TG-Persona"
 BRANCH = "main"
 SERVICE = "tg-persona"
+SUPERVISOR_PROGRAM = str(os.environ.get("TG_SUPERVISOR_PROGRAM") or SERVICE)
+HEALTH_TIMEOUT = 180
+HEALTH_TIMEOUT_MIN = 30
+HEALTH_TIMEOUT_MAX = 900
 BASE = Path(__file__).resolve().parent
 DATA = BASE / "data"
 VERSION_FILE = BASE / "VERSION"
@@ -81,6 +87,10 @@ def _log(msg):
     with _STATE_LOCK:
         STATE["log"] = (STATE["log"] + [time.strftime("%H:%M:%S") + "  " + str(msg)])[-200:]
         _state()
+    try:
+        diagnostics.event("update", phase=STATE.get("phase"), message=str(msg)[:500])
+    except Exception:
+        pass
 
 
 _TOKEN_CACHE = {"value": None}
@@ -128,6 +138,91 @@ def current_version():
         return "0.0.0"
 
 
+def changelog_path():
+    return BASE / "CHANGELOG.md"
+
+
+_CHANGELOG_HEAD = re.compile(
+    r"^##\s+v?(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?)\s*(?:·\s*([0-9]{4}-[0-9]{2}-[0-9]{2}))?\s*$",
+    re.MULTILINE,
+)
+
+
+def parse_changelog(text):
+    """Parse top-level `## x.y.z · date` sections, newest first in file order."""
+    text = str(text or "")
+    matches = list(_CHANGELOG_HEAD.finditer(text))
+    entries = []
+    for index, match in enumerate(matches):
+        start = match.end()
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
+        body = text[start:end]
+        body = body.split("\n<details", 1)[0]
+        body = re.sub(r"<!--.*?-->", "", body, flags=re.DOTALL)
+        body = body.strip()
+        if not body:
+            continue
+        entries.append({
+            "version": match.group(1),
+            "date": match.group(2) or "",
+            "body": body,
+            "markdown": "## %s%s\n\n%s" % (
+                match.group(1), (" · " + match.group(2)) if match.group(2) else "", body),
+        })
+    return entries
+
+
+def changelog_since(text, current, latest, limit=14000):
+    """Return markdown for versions newer than current and no newer than latest."""
+    current_v = _ver_tuple(current)
+    latest_v = _ver_tuple(latest)
+    picked = [entry for entry in parse_changelog(text)
+              if current_v < _ver_tuple(entry["version"]) <= latest_v]
+    if not picked:
+        return ""
+    output = "\n\n".join(entry["markdown"] for entry in picked).strip()
+    if len(output) > limit:
+        output = output[:limit].rstrip() + "\n\n…（日志过长，已截断）"
+    return output
+
+
+def fetch_changelog(commit):
+    """Read CHANGELOG.md at the exact commit used by the update checker."""
+    if not re.fullmatch(r"[0-9a-f]{40}", str(commit or "")):
+        raise RuntimeError("更新日志 commit 无效")
+    url = f"https://raw.githubusercontent.com/{REPO}/{commit}/CHANGELOG.md"
+    return _http_get(url, timeout=20, limit=2 * 1024 * 1024).decode("utf-8")
+
+
+def latest_changelog_since(current=None, latest=None, commit=None, limit=14000):
+    """Fetch the latest commit changelog and cut it down to the versions this user missed."""
+    with _STATE_LOCK:
+        commit = commit or STATE.get("latest_commit")
+        latest = latest or STATE.get("latest")
+    if not commit or not latest:
+        commit, latest = _resolve_main()
+    text = fetch_changelog(commit)
+    return latest, changelog_since(text, current or current_version(), latest, limit=limit)
+
+
+def changelog_history(limit=10):
+    """Local changelog history for the update centre; no network."""
+    try:
+        text = changelog_path().read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return []
+    current = current_version()
+    items = []
+    for entry in parse_changelog(text)[:max(1, min(int(limit), 20))]:
+        items.append({
+            "version": entry["version"],
+            "date": entry["date"],
+            "body": entry["body"],
+            "current": entry["version"] == current,
+        })
+    return items
+
+
 def _ver_tuple(v):
     parts = []
     for x in str(v).split("."):
@@ -160,6 +255,16 @@ def _resolve_main():
         f"https://raw.githubusercontent.com/{REPO}/{commit}/VERSION",
         timeout=20, limit=4096))
     return commit, version
+
+
+def fetch_latest_version():
+    """Lightweight background probe: read main/VERSION without spending API quota."""
+    url = f"{RAW_VERSION}?t={int(time.time() * 1000)}"
+    return _valid_version(_http_get(url, timeout=15, limit=4096))
+
+
+def is_newer(version):
+    return _ver_tuple(version) > _ver_tuple(current_version())
 
 
 def fetch_latest():
@@ -211,6 +316,8 @@ def _release_lock(fd):
 # Only direct, historical updater directories are eligible. No caller paths.
 _BACKUP_NAMES = re.compile(r"(?:backup-[0-9]{8}-[0-9]{6}|update-[0-9a-f]{32})", re.ASCII)
 _BACKUP_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+AUTO_BACKUP_LIMIT = 6
+AUTO_BACKUP_KEEP = 1
 
 
 def _backup_kind(name):
@@ -521,6 +628,29 @@ def cleanup_backups(mode="keep_latest", keep=1):
             os.close(data_fd)
 
 
+def auto_cleanup_backups(limit=AUTO_BACKUP_LIMIT):
+    """Trim update history once it reaches the retention limit.
+
+    Keep the newest restorable code backup, matching the manual “保留最新一份”
+    action. A locked/active update is normal, not an error: return a skipped
+    result so the maintenance loop can retry shortly instead of deleting while
+    the updater is still using its transaction.
+    """
+    if type(limit) is not int or limit < 2:
+        raise ValueError("limit 必须是 >=2 的整数")
+    listing = list_backups()
+    count = listing["count"]
+    if count < limit:
+        return {"ok": True, "skipped": "below_limit", "count": count,
+                "deleted": [], "freed_bytes": 0, "remaining": count}
+    if not listing["cleanup_allowed"]:
+        return {"ok": False, "skipped": "blocked", "count": count,
+                "reason": listing["reason"], "deleted": [], "freed_bytes": 0,
+                "remaining": count}
+    result = cleanup_backups("keep_latest", AUTO_BACKUP_KEEP)
+    return dict(result, skipped=None, count_before=count)
+
+
 def _safe_extract(blob, destination):
     """Manually extract only regular files/directories; no extractall filters.
 
@@ -686,11 +816,45 @@ def _healthy(url):
         return False
 
 
+def container_mode():
+    """Docker 版由 supervisord 托管；普通部署不设这个变量，仍走 systemd/原有逻辑。"""
+    return str(os.environ.get("TG_DEPLOY_MODE") or "").strip().lower() == "docker"
+
+
 def _service_pid():
     result = subprocess.run(["systemctl", "show", SERVICE, "--property=MainPID",
                              "--value"], check=True, timeout=10,
                             stdout=subprocess.PIPE, text=True)
     return int(result.stdout.strip() or "0")
+
+
+def _supervisor_pid():
+    result = subprocess.run(["supervisorctl", "pid", SUPERVISOR_PROGRAM],
+                            check=True, timeout=10,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    return int((result.stdout or "").strip() or "0")
+
+
+def restart_service():
+    """给迁移恢复等调用方用的重启入口；Docker 里必须脱离应用进程组重启。
+
+    直接在 uvicorn 进程里跑 ``supervisorctl restart`` 会被 supervisord 的
+    stopasgroup 一起杀掉，应用停掉后再也没人把它拉起来。这里用独立会话启动
+    一个短命令，让它在应用被停掉后仍然存活并完成 start。
+    """
+    if container_mode():
+        if not shutil.which("supervisorctl"):
+            raise RuntimeError("Docker 模式需要 supervisorctl")
+        log_path = DATA / "restart.log"
+        try:
+            with log_path.open("ab") as out:
+                subprocess.Popen(["supervisorctl", "restart", SUPERVISOR_PROGRAM],
+                                 stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+                                 start_new_session=True, close_fds=True)
+        except OSError as error:
+            raise RuntimeError(f"Docker 重启命令启动失败: {error}") from error
+        return
+    subprocess.run(["systemctl", "restart", SERVICE], check=True, timeout=45)
 
 
 def _restart_plan():
@@ -712,7 +876,13 @@ def _restart_plan():
     plan = {"active_pid": pid, "identity": _process_identity(pid),
             "python": sys.executable, "argv": argv, "cwd": os.getcwd(),
             "health_url": url}
-    if Path("/run/systemd/system").is_dir():
+    if container_mode():
+        if not shutil.which("supervisorctl"):
+            raise RuntimeError("Docker 模式需要 supervisorctl")
+        if _supervisor_pid() != pid:
+            raise RuntimeError("supervisord 中的主进程与当前进程不同")
+        plan["mode"] = "supervisor"
+    elif Path("/run/systemd/system").is_dir():
         if not shutil.which("systemctl") or not shutil.which("systemd-run"):
             raise RuntimeError("systemd 更新需要 systemctl 和 systemd-run")
         if _service_pid() != pid:
@@ -739,7 +909,7 @@ def _stop_process(plan):
     if not identity or _process_identity(pid) != identity:
         return
     os.kill(pid, signal.SIGTERM)
-    deadline = time.monotonic() + 15
+    deadline = time.monotonic() + 90
     while _process_identity(pid) == identity and time.monotonic() < deadline:
         time.sleep(0.2)
     if _process_identity(pid) == identity:
@@ -758,6 +928,37 @@ def _restart(plan, txdir):
         pid = _service_pid()
         if pid <= 0 or pid == plan["active_pid"]:
             raise RuntimeError("systemd 未启动新的服务进程")
+    elif plan["mode"] == "supervisor":
+        # 不能只依赖 supervisord 启动时读到的 stopwaitsecs：面板修复配置后
+        # 不 docker restart，旧 supervisord 仍是 10 秒，长任务会在 Telethon
+        # disconnect 之前被 SIGKILL。这里直接给应用 SIGTERM，等它自己完成
+        # 会话断开；supervisord 的 autorestart 会拉起新进程。
+        old_pid, old_identity = plan["active_pid"], plan["identity"]
+        try:
+            os.kill(old_pid, signal.SIGTERM)
+        except OSError:
+            pass
+        deadline = time.monotonic() + 90
+        while _process_identity(old_pid) == old_identity and time.monotonic() < deadline:
+            time.sleep(0.2)
+        if _process_identity(old_pid) == old_identity:
+            try:
+                os.kill(old_pid, signal.SIGKILL)
+            except OSError:
+                pass
+            _log("应用 90 秒内未退出，已 SIGKILL；session 可能未完整断开")
+        pid = 0
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            try:
+                pid = _supervisor_pid()
+            except Exception:
+                pid = 0
+            if pid > 0 and pid != old_pid:
+                break
+            time.sleep(0.2)
+        if pid <= 0 or pid == old_pid:
+            raise RuntimeError("supervisord 未启动新的服务进程")
     else:
         _stop_process(plan)
         # Reject unrelated listeners/left-over workers on the original port.
@@ -774,8 +975,29 @@ def _restart(plan, txdir):
         raise RuntimeError("新进程已退出")
 
 
-def _health_check(plan, timeout=60):
-    deadline, consecutive = time.monotonic() + timeout, 0
+def _health_timeout():
+    """冷启动可能很慢；默认给 3 分钟，可用环境变量覆盖。
+
+    低配 VPS 上 Python + Telethon 首次导入经常超过 60 秒。旧版写死 60 秒会把
+    正常冷启动误判成失败并回滚，所以这里放宽默认值；仍保留上限，避免进程
+    卡死时无限等待。
+    """
+    raw = str(os.environ.get("TG_PERSONA_HEALTH_TIMEOUT") or "").strip()
+    if not raw:
+        return HEALTH_TIMEOUT
+    try:
+        value = int(raw)
+    except ValueError:
+        return HEALTH_TIMEOUT
+    if not HEALTH_TIMEOUT_MIN <= value <= HEALTH_TIMEOUT_MAX:
+        return HEALTH_TIMEOUT
+    return value
+
+
+def _health_check(plan, timeout=None):
+    timeout = _health_timeout() if timeout is None else max(1, int(timeout))
+    started = time.monotonic()
+    deadline, next_note, consecutive = started + timeout, started + 15, 0
     while time.monotonic() < deadline:
         alive = _process_identity(plan["active_pid"]) == plan["identity"]
         if not plan["identity"] or not alive:
@@ -784,11 +1006,21 @@ def _health_check(plan, timeout=60):
             result = subprocess.run(["systemctl", "is-active", "--quiet", SERVICE],
                                     timeout=10)
             alive = result.returncode == 0 and _service_pid() == plan["active_pid"]
+        elif plan["mode"] == "supervisor":
+            try:
+                alive = _supervisor_pid() == plan["active_pid"]
+            except Exception:  # noqa: BLE001
+                alive = False
         consecutive = consecutive + 1 if alive and _healthy(plan["health_url"]) else 0
         if consecutive >= 3:
             return
+        now = time.monotonic()
+        if now >= next_note:
+            _log("等待新服务通过健康检查：已 %d 秒，最多 %d 秒" %
+                 (int(now - started), timeout))
+            next_note = now + 15
         time.sleep(1)
-    raise RuntimeError("重启后健康检查超时")
+    raise RuntimeError("重启后健康检查超时（上限 %d 秒）" % timeout)
 
 
 def _launch_helper(txdir, plan):
@@ -828,10 +1060,19 @@ def _run_transaction(txdir, tx):
         _state(dependency_rollback=False)
         _atomic_json(txdir / "mutation.json", {"started": True})
         restoring = True
-        _pip_install(src / "requirements.txt", python=plan["python"])
+        requirements = src / "requirements.txt"
+        if container_mode() and (src / "requirements-base.txt").is_file():
+            requirements = src / "requirements-base.txt"
+        _pip_install(requirements, python=plan["python"])
         _state(phase="replace")
         _replace(src, entries)
         _state(phase="restart")
+        # 重启前抓取每个账号的 session 一致性快照；即使 Docker 卷/文件被
+        # 误删，启动时也能恢复，不会直接变成“全部账号未登录”。
+        try:
+            diagnostics.snapshot_sessions(DATA, "pre-restart-" + str(tx.get("version") or ""))
+        except Exception:
+            _log("session 快照失败，继续重启（启动时仍会尝试旧快照恢复）")
         restart_attempted = True
         _restart(plan, txdir)
         _state(phase="health")
@@ -900,6 +1141,9 @@ def _do_recovery(fd, txdir):
         _atomic_json(txdir / "plan.json", plan)
         _atomic_json(txdir / "environment.json", dict(os.environ))
         shutil.copy2(Path(__file__), txdir / "helper.py")
+        # helper.py 在事务目录里执行，sys.path[0] 是事务目录；只复制 updater.py
+        # 会让它 import diagnostics 失败，表现为“独立更新监督器未就绪”。
+        shutil.copy2(Path(__file__).with_name("diagnostics.py"), txdir / "diagnostics.py")
         for name in ("ready.json", "cancelled.json"):
             (txdir / name).unlink(missing_ok=True)
         _state(phase="recovery_handoff")
@@ -924,6 +1168,7 @@ def _helper_main(txdir):
     tx = json.loads((txdir / "transaction.json").read_text(encoding="utf-8"))
     BASE = Path(tx["base"]).resolve()
     DATA, VERSION_FILE = BASE / "data", BASE / "VERSION"
+    diagnostics.init(DATA)
     if txdir.parent != DATA or not txdir.name.startswith("update-"):
         raise RuntimeError("监督器事务目录无效")
     # Environment may contain secrets; saved with mode 0600 in a 0700 directory.
@@ -985,6 +1230,10 @@ def _do_update(fd, force=False):
         _atomic_json(txdir / "plan.json", plan)
         _atomic_json(txdir / "environment.json", dict(os.environ))
         shutil.copy2(Path(__file__), txdir / "helper.py")
+        # helper.py 从 txdir 启动，sys.path[0] 是 txdir 而不是应用根目录；
+        # diagnostics 是本地模块，必须和 helper 一起复制，否则更新助手会在
+        # import 阶段直接退出，表现为“独立更新监督器未就绪”。
+        shutil.copy2(Path(__file__).with_name("diagnostics.py"), txdir / "diagnostics.py")
         _state(phase="handoff")
         _log("备份 manifest 位于 data/" + txdir.name + "/manifest.json")
         _launch_helper(txdir, plan)

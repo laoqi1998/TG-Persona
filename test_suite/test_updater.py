@@ -104,6 +104,16 @@ class UpdaterTest(unittest.TestCase):
         self.assertEqual(u.current_version(), "0.0.0")
         self.assertEqual(u._ver_tuple("1.2.3-beta"), (1, 2, 3))
 
+    def test_light_probe_reads_main_version_without_api(self):
+        with patch.object(u, "_http_get", return_value=b"9.9.9\n") as get:
+            self.assertEqual(u.fetch_latest_version(), "9.9.9")
+        self.assertIn("/main/VERSION?t=", get.call_args.args[0])
+
+    def test_is_newer(self):
+        with patch.object(u, "current_version", return_value="2.8.6"):
+            self.assertTrue(u.is_newer("2.8.7"))
+            self.assertFalse(u.is_newer("2.8.6"))
+
     def test_resolve_main_pins_raw_version(self):
         calls = []
         def get(url, **kwargs):
@@ -397,6 +407,7 @@ class UpdaterTest(unittest.TestCase):
         def handoff(txdir, plan):
             self.assert_old()  # no code/pip mutation in the parent
             self.assertEqual((txdir / "helper.py").read_bytes(), Path(u.__file__).read_bytes())
+            self.assertEqual((txdir / "diagnostics.py").read_bytes(), Path(u.diagnostics.__file__).read_bytes())
             self.assertEqual((txdir / "environment.json").stat().st_mode & 0o777, 0o600)
         fd = u._acquire_lock()
         u._state(running=True, ok=None)
@@ -599,6 +610,36 @@ class UpdaterTest(unittest.TestCase):
         self.assertEqual(popen.call_args.kwargs["cwd"], str(self.base))
         self.assertEqual(plan["active_pid"], 11)
 
+    def test_health_timeout_defaults_to_180_and_allows_env_override(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("TG_PERSONA_HEALTH_TIMEOUT", None)
+            self.assertEqual(u._health_timeout(), 180)
+        for raw, expected in (("240", 240), ("29", 180), ("901", 180), ("abc", 180)):
+            with patch.dict(os.environ, {"TG_PERSONA_HEALTH_TIMEOUT": raw}):
+                self.assertEqual(u._health_timeout(), expected)
+
+    def test_health_allows_slow_cold_start_beyond_old_60_seconds(self):
+        plan = {"mode": "systemd", "active_pid": 11, "identity": "new",
+                "health_url": "http://localhost:9123/"}
+        clock = {"now": 0}
+
+        def mono():
+            value = clock["now"]
+            clock["now"] += 1
+            return value
+
+        def healthy(_url):
+            return clock["now"] >= 58
+
+        with patch.object(u, "_process_identity", return_value="new"), \
+                patch.object(u, "_service_pid", return_value=11), \
+                patch("updater.subprocess.run", return_value=Mock(returncode=0)), \
+                patch.object(u, "_healthy", side_effect=healthy), \
+                patch.object(u.time, "monotonic", side_effect=mono), \
+                patch.object(u.time, "sleep"):
+            u._health_check(plan)
+        self.assertGreaterEqual(clock["now"], 60)
+
     def test_health_requires_stable_process_and_three_http_successes(self):
         plan = {"mode": "systemd", "active_pid": 11, "identity": "new", "health_url": "http://localhost:9123/"}
         with patch.object(u, "_process_identity", return_value="new"), \
@@ -610,20 +651,20 @@ class UpdaterTest(unittest.TestCase):
         self.assertEqual(health.call_count, 5)
         with patch.object(u, "_process_identity", return_value=None):
             with self.assertRaises(RuntimeError):
-                u._health_check(plan)
+                u._health_check(plan, timeout=60)
         with patch.object(u.time, "monotonic", side_effect=[0, 61]):
             with self.assertRaises(RuntimeError):
-                u._health_check(plan)
+                u._health_check(plan, timeout=60)
 
     def test_health_rejects_inactive_systemd_even_with_http_200(self):
         plan = {"mode": "systemd", "active_pid": 11, "identity": "new", "health_url": "http://localhost:9123/"}
         with patch.object(u, "_process_identity", return_value="new"), \
                 patch("updater.subprocess.run", return_value=Mock(returncode=1)), \
                 patch.object(u, "_healthy", return_value=True), \
-                patch.object(u.time, "monotonic", side_effect=[0, 0, 61]), \
+                patch.object(u.time, "monotonic", side_effect=[0, 0, 0, 61]), \
                 patch.object(u.time, "sleep"):
             with self.assertRaises(RuntimeError):
-                u._health_check(plan)
+                u._health_check(plan, timeout=60)
 
     def test_stop_process_never_signals_reused_pid(self):
         plan = {"active_pid": 10, "identity": "old"}
@@ -753,6 +794,30 @@ class UpdaterTest(unittest.TestCase):
         resolve.assert_not_called()
         self.assertTrue(u.snapshot()["running"])
         self.assert_old()
+
+    def test_changelog_since_only_includes_missed_versions(self):
+        text = ("# 更新日志\n\n"
+                "## 1.0.3 · 2026-12-05\n### 新增\n- C\n\n"
+                "## 1.0.2 · 2026-12-04\n### 修复\n- B\n\n"
+                "## 1.0.1 · 2026-12-03\n### 优化\n- A\n\n"
+                "## 1.0.0 · 2026-12-02\n### 修复\n- old\n")
+        notes = u.changelog_since(text, "1.0.1", "1.0.3")
+        self.assertIn("## 1.0.3", notes)
+        self.assertIn("## 1.0.2", notes)
+        self.assertNotIn("## 1.0.1", notes)
+        self.assertNotIn("old", notes)
+
+    def test_changelog_history_reads_local_and_marks_current(self):
+        (self.base / "CHANGELOG.md").write_text(
+            "# 更新日志\n\n"
+            "## 1.0.2 · 2026-12-04\n### 修复\n- B\n\n"
+            "## 1.0.1 · 2026-12-03\n### 优化\n- A\n\n"
+            "## 1.0.0 · 2026-12-02\n### 新增\n- base\n", encoding="utf-8")
+        items = u.changelog_history(2)
+        self.assertEqual([x["version"] for x in items], ["1.0.2", "1.0.1"])
+        items = u.changelog_history(10)
+        self.assertTrue(items[2]["current"])
+        self.assertFalse(items[0]["current"])
 
     def test_helper_dispatches_recovery_mode(self):
         txdir, tx = self.transaction()

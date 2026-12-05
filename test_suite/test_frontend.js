@@ -6,7 +6,9 @@ const html=fs.readFileSync(path.join(__dirname,'../web/index.html'),'utf8');
 function cardOf(id){
   const start=html.indexOf('id="'+id+'"');
   if(start<0)return '';
-  const next=html.indexOf('<div class="fold sub-fold" id="',start+10);
+  const rest=html.slice(start+10);
+  const match=rest.search(/<div class="fold sub-fold[^"]*" id="/);
+  const next=match<0?-1:start+10+match;
   return html.slice(start,next<0?html.length:next);
 }
 function formOf(id){
@@ -137,7 +139,10 @@ async function test(name,fn){
     context.groupInput=[{chat_id:'-100123',name,watched:false}];
     run('allGroups=groupInput;globalThis.__injected=0;renderGroups()');
     const markup=element('#gAll').innerHTML;
-    assert(!/onclick=/.test(markup));assert(!markup.includes('<img'));
+    assert(!/onclick=/.test(markup));assert(!markup.includes('<img src=x'));
+    assert.strictEqual((markup.match(/<img /g)||[]).length,1,'群名不能注入额外图片');
+    assert(markup.includes('/group-avatar?chat_id=-100123'),'群头像走独立图片接口');
+    assert(markup.includes('account_id='),'群头像必须带当前账号，不能串号');
     assert(markup.includes('&lt;img'));assert(markup.includes('data-add-group="-100123"'));
     const btn={dataset:{addGroup:'-100123'}};
     element('#gAll').listeners.click({target:{closest:()=>btn}});
@@ -145,8 +150,9 @@ async function test(name,fn){
     assert.strictEqual(run('globalThis.__injected'),0);
   });
   await test('数字群ID和空群名正常渲染，ID可搜索',async()=>{
-    context.groupInput=[{chat_id:-10012,name:null,watched:false}];run('allGroups=groupInput;watchedGroups=[];renderGroups()');
+    context.groupInput=[{chat_id:-10012,name:null,watched:false,has_photo:false}];run('allGroups=groupInput;watchedGroups=[];renderGroups()');
     assert(element('#gAll').innerHTML.includes('data-add-group="-10012"'));
+    assert(!element('#gAll').innerHTML.includes('/group-avatar?chat_id=-10012'),'已知没有头像的群不再发图片请求');
     element('#gSearch').value='-10012';run('renderGroups()');
     assert(element('#gAll').innerHTML.includes('data-add-group="-10012"'));
     element('#gSearch').value='hello';run('renderGroups()');
@@ -174,37 +180,54 @@ async function test(name,fn){
     assert(area.includes('id="logKindMore"')&&area.includes('<option value="custom"'));
     for(const k of ['scheduled_register','link_register','button_register','code_register','grabcodes'])assert(!area.includes('data-k="'+k+'"'),k);
     assert.strictEqual((html.match(/id="logMore"/g)||[]).length,1);
+    assert(js.includes("document.querySelectorAll('#logSeg > button[data-k]')"),'日志计数只能更新分类按钮，不能覆盖自绘下拉触发器');
+    assert(js.includes("document.querySelectorAll('#logKindMore option[data-k]')"),'日志下拉计数要更新真实 select');
+    assert(!js.includes("document.querySelectorAll('#logMore option[data-k]')"),'不能把加载更早按钮当成下拉容器');
     const kinds=js.slice(js.indexOf('const LOG_KINDS={'),js.indexOf('};',js.indexOf('const LOG_KINDS={'))+2);
     assert(kinds.includes("grab:'抢注'"));
     for(const k of ['scheduled_register','link_register','button_register','code_register','cc_register','grabcodes'])assert(kinds.includes(k+":'抢注'"),k);
     assert(!/定时抢注|链接抢注|按钮开注|兑换码抢注/.test(kinds));
   });
   await test('群组统一列表筛选、ID搜索和批量入口存在',async()=>{
-    const area=html.slice(html.indexOf('id="groupListCard"'),html.indexOf('<section id="tab-rules"'));
+    const area=html.slice(html.indexOf('<section id="tab-groups">'),html.indexOf('<section id="tab-rules"'));
     for(const v of ['all','watched','unwatched'])assert(area.includes('data-group-filter="'+v+'"'));
     assert(area.includes('id="gBatchToggle"')&&area.includes('id="gBatchAdd"'));
     assert(area.includes('搜索群名或群 ID'));
     assert(html.includes('.search input{width:100%;padding-left:12px;padding-right:40px}'));
+    assert(!area.includes('id="groupListCard" class="card fold'),'监听群不应再有群组折叠层');
+    assert(area.includes('class="group-batch-pill"')&&area.includes('group-filter'));
+    assert(js.includes('class="group-switch')&&js.includes('groupMemberText(g.members)')&&!js.includes('class="s mono">${esc(String(g.chat_id))'));
+  });
+  await test('关键词规则页：标签、开关、更多菜单与快速添加',async()=>{
+    const area=html.slice(html.indexOf('<section id="tab-rules">'),html.indexOf('<section id="tab-logs">'));
+    assert(area.includes('class="rules-head"')&&area.includes('class="rule-add"')&&!area.includes('class="btn addtask"'));
+    assert(area.includes('class="rule-quick"')&&area.includes('data-rule-quick="reply"')&&area.includes('data-rule-quick="react"')&&area.includes('data-rule-quick="both"'));
+    assert(js.includes('class="rule-kws"')&&js.includes('class="rule-kw"')&&js.includes('ruleScopeParts'));
+    assert(js.includes('class="rule-menu"')&&js.includes('删除规则')&&js.includes('function quickAddRule'));
+    assert(!js.includes('onclick="editRule(${r.id})">编辑</button>'),'编辑和删除不应并排');
   });
   await test('背景氛围层：三团柔光，四套主题昼夜各有一套颜色',async()=>{
     assert(html.includes('<div class="bg-aura" aria-hidden="true"><i class="ba1"></i><i class="ba2"></i><i class="ba3"></i></div>'));
     assert(/\.bg-aura\{position:fixed;inset:0;z-index:0;pointer-events:none;overflow:hidden/.test(html));
-    assert(html.includes('radial-gradient(circle,var(--aura-a),transparent 66%)'));
+    assert(html.includes('radial-gradient(circle,var(--aura-a),transparent 64%)'));
     assert(html.includes('@keyframes auraFloat'));
     assert(html.includes('@media(prefers-reduced-motion:reduce){.bg-aura i{animation:none}}'));
-    assert(html.includes('html[data-theme="light"] .bg-aura{opacity:.62}'));
+    assert(html.includes('html[data-theme="light"] .bg-aura{opacity:.55}'));
+    // 底部用页面底色收光，保证页脚回到纯黑
+    assert(html.includes('.bg-aura::after{content:"";position:absolute;inset:0;background:linear-gradient(180deg,transparent 52%,var(--bg) 94%)}'));
+    assert(html.includes('radial-gradient(circle,var(--aura-a),transparent 64%)'));
     // 基础（森林）暗/亮
-    assert(html.includes('--aura-a:rgba(88,180,132,.16)'));
-    assert(html.includes('--aura-a:rgba(87,135,72,.10)'));
+    assert(html.includes('--aura-a:rgba(88,180,132,.10)'));
+    assert(html.includes('--aura-a:rgba(87,135,72,.072)'));
     // 墨纸
-    assert(html.includes('html[data-palette="paper"]{\n  --aura-a:rgba(243,240,231,.055)'));
-    assert(html.includes('html[data-palette="paper"][data-theme="light"]{\n  --aura-a:rgba(35,35,31,.038)'));
+    assert(html.includes('html[data-palette="paper"]{\n  --aura-a:rgba(243,240,231,.032)'));
+    assert(html.includes('html[data-palette="paper"][data-theme="light"]{\n  --aura-a:rgba(35,35,31,.028)'));
     // 昼夜（紫，最接近 Drivemby）
-    assert(html.includes('html[data-palette="daynight"]{\n  --aura-a:rgba(143,125,255,.18)'));
-    assert(html.includes('html[data-palette="daynight"][data-theme="light"]{\n  --aura-a:rgba(179,116,15,.075)'));
+    assert(html.includes('html[data-palette="daynight"]{\n  --aura-a:rgba(143,125,255,.115)'));
+    assert(html.includes('html[data-palette="daynight"][data-theme="light"]{\n  --aura-a:rgba(179,116,15,.055)'));
     // 罐景
-    assert(html.includes('html[data-palette="capsule"]{\n  --aura-a:rgba(48,72,150,.30)'));
-    assert(html.includes('html[data-palette="capsule"][data-theme="light"]{\n  --aura-a:rgba(169,99,26,.09)'));
+    assert(html.includes('html[data-palette="capsule"]{\n  --aura-a:rgba(48,72,150,.20)'));
+    assert(html.includes('html[data-palette="capsule"][data-theme="light"]{\n  --aura-a:rgba(169,99,26,.07)'));
     // 亮色透明度整体低于暗色，避免糊白
     assert(!/--aura-a:rgba\([^)]*,\.(2|3|4|5|6|7|8|9)\)/.test(html.split('html[data-palette="capsule"][data-theme="light"]')[1]||''));
   });
@@ -225,11 +248,11 @@ async function test(name,fn){
     assert(!html.includes('padding-bottom:max(24px,env(safe-area-inset-bottom))'));
     assert(html.includes('padding:20px 16px calc(92px + env(safe-area-inset-bottom))'));
     assert(html.includes("if(typeof navigator!=='undefined'&&/Android/i.test(navigator.userAgent))document.documentElement.classList.add('is-android')"));
-    assert(html.includes('html.is-android .tabbar{left:28px;right:28px;bottom:28px'));
-    assert(html.includes('html.is-android main{padding-bottom:calc(92px + 64px)}'));
+    assert(html.includes('html[data-dock="float"] .tabbar{left:50%'));
+    assert(html.includes('html[data-dock="float"] main{padding-bottom:calc(108px'));
     assert(html.includes('M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2')&&html.includes('M22 21v-2a4 4 0 0 0-3-3.87'));
     assert(html.includes('.logo .dot.on{background:var(--acc);box-shadow:0 0 0 3px var(--acc-soft);animation:pulse 2s infinite}'));
-    assert(html.includes('id="t-autos" onclick="goTab(\'autos\')"')&&html.includes('</svg></span>自动</div>'));
+    assert(html.includes('id="t-autos" onclick="goTab(\'autos\')"')&&html.includes('<span class="tb-label">自动</span>'));
   });
   await test('自动化分类筛选与AI试跑合并，导出入移到设置',async()=>{
     const autos=html.slice(html.indexOf('<section id="tab-autos">'),html.indexOf('<section id="tab-groups">'));
@@ -238,6 +261,23 @@ async function test(name,fn){
     assert(autos.includes('id="aiToolTabs"')&&autos.includes('id="aiRunPane"')&&!autos.includes('id="aiRunCard"'));
     assert(!autos.includes('id="configExportAll"')&&settings.includes('id="configExportAll"'));
     assert(settings.includes('</svg>系统与设置</span>')&&settings.includes('</svg>导入与导出</span>')&&settings.includes('</svg>AI学习拓展</span>'));
+  });
+  await test('移动端自动化按分类与子分类分层，详情独立展开',async()=>{
+    const autos=html.slice(html.indexOf('<section id="tab-autos">'),html.indexOf('<section id="tab-groups">'));
+    for(const id of ['mAutoHub','mAutoSub','mAutoSubList','mAutoNewBtn','mAutoDetail','mAutoDetailBody'])assert(autos.includes('id="'+id+'"'));
+    assert(autos.includes('class="mauto-back"')&&autos.includes('mAutoShowHub()')&&autos.includes('mAutoNewTask()'));
+    assert(js.includes('const MAUTO_TOP=')&&js.includes("title:'抢注册'")&&js.includes("title:'定时签到'")&&js.includes("title:'自定义'")&&js.includes("title:'测能力'"));
+    for(const group of ['保号与水群','红包与抢注册','AI能力与自定义'])assert(js.includes(group),'缺少大类 '+group);
+    assert(js.includes('class="mset-row"')&&js.includes('class="mset-label"'),'自动化大类要复用设置页的分组列表样式');
+    assert(js.includes("group:'保号与水群',title:'AI 水群'")&&js.includes("group:'红包与抢注册',title:'抢红包'"));
+    for(const fn of ['mAutoOpen','mAutoOpenSub','mAutoShowSub','mAutoShowHub','mAutoOpenCard','mAutoBack','mAutoNewTask','updateAutoHub'])assert(js.includes('function '+fn+'('),'缺少 '+fn);
+    assert(js.includes("document.querySelectorAll('#mAutoHub [data-auto-cat]')"),'胶囊筛选要同步过滤分类入口');
+    assert(js.includes('if(typeof mAutoApplyFilter===\'function\')mAutoApplyFilter(view)'),'setAutoView 要刷新分类入口');
+    assert(js.includes("if(typeof updateAutoHub==='function')updateAutoHub();"),'任务计数渲染后要刷新分类汇总');
+    assert(js.includes("el.classList.add('open','mauto-detail-target','mauto-fixed')"),'详情外层要固定展开');
+    const css=html.slice(0,html.indexOf('</style>'));
+    assert(css.includes('#tab-autos>.card[data-auto-cat]{display:none}'),'移动端要隐藏原来的平铺任务卡');
+    assert(css.includes('#tab-autos.m-auto-sub #mAutoSub{display:block}')&&css.includes('#tab-autos.m-auto-detail #mAutoDetail{display:block}'));
   });
   await test('统一备份上传控件包含开关时间账号与手动入口',async()=>{
     const settings=html.slice(html.indexOf('<section id="tab-settings">'),html.indexOf('</main>'));
@@ -264,13 +304,19 @@ async function test(name,fn){
     assert(html.includes("if(msg==='未登录面板'){const g=document.querySelector('#loginGate')"));
     assert(html.includes('panelLocked=true;stopPanelTimers()'));
   });
+  await test('登录页密码不再触发浏览器保存错误凭据',async()=>{
+    assert(html.includes('.lg-secret{-webkit-text-security:disc;text-security:disc}'));
+    assert(html.includes('id="lgPw" class="lg-secret"')&&!html.includes('<input type="password" id="lgPw"'));
+    assert(html.includes('name="panel_access_key"')&&html.includes('name="panel_captcha"'));
+    assert(html.includes("if(!masked){el.type='password';el.setAttribute('autocomplete','new-password')}"));
+  });
   await test('登录必须填写验证码，退出按钮有真实绑定',async()=>{
     assert(html.includes('id="btnPanelOut" onclick="btnPanelOut()"'));
     assert(html.includes("el.textContent='请输入图形验证码'"));
     assert(html.includes("fetch('/api/settings',{headers:{'Accept':'application/json'}}"));
   });
   await test('主题组件：主题/组件两栏，右上角三件套成套切换',async()=>{
-    assert(html.includes('主题组件</span>'));
+    assert(html.includes('主题与组件</span>'));
     assert(html.includes('data-ap-tab="theme"')&&html.includes('data-ap-tab="component"'));
     assert(html.includes('data-ap-pane="theme"')&&html.includes('data-ap-pane="component"'));
     assert(html.includes('data-component-card="pixel"')&&html.includes('data-component-card="focus"')&&html.includes('data-component-card="sketch"'));
@@ -282,6 +328,19 @@ async function test(name,fn){
     assert(html.includes("applyComponent(localStorage.getItem('tgp_component')||'pixel',false)"));
     assert(html.includes("FocusSwitchSet.syncTheme(t)"));
     assert(html.includes('.fs-mount .sr{'));
+  });
+  await test('底部导航可选经典/悬浮/简约/浮岛，并修复键盘收起后输入框焦点',async()=>{
+    assert(html.includes('data-dock-card="classic"')&&html.includes('data-dock-card="hover"')&&html.includes('data-dock-card="compact"')&&html.includes('data-dock-card="float"'));
+    assert(html.includes("L.getItem('tgp_dock_v')")&&html.includes("d='float'"),'首屏要做一次性浮岛迁移');
+    assert(html.includes("dataset.dock=(d==='compact'||d==='float'||d==='hover')?d:'float'"),'首屏默认浮岛，并恢复之后的选择');
+    assert(html.includes('html[data-dock="compact"] .tabbar')&&html.includes('html[data-dock="float"] .tabbar')&&html.includes('html[data-dock="hover"] .tabbar'));
+    assert(html.includes('flex:0 0 clamp(96px,28vw,112px)'),'浮岛当前项胶囊要收窄，不能挤占其他图标');
+    assert(html.includes('.tb-label')&&html.includes("function applyDock(")&&html.includes('ui_dock:d'));
+    assert(html.includes("applyDock(localStorage.getItem('tgp_dock')||'float',false)"),'启动兜底也应是浮岛');
+    assert(html.includes('LiquidNav.hide()')&&html.includes("bar.classList.remove('liquid-on','liquid-paint','liquid-drag')"),'切换底栏要清掉液态残留，避免背景变透明');
+    assert(html.includes('ops-typing-bubble')&&html.includes('ops-caret')&&html.includes("wrap.id='opsTyping'"),'bot 思考时要有竖条动画占位');
+    assert(html.includes("document.addEventListener('pointerdown'")&&html.includes('i.blur()'));
+    assert(html.includes('opsInputEl.focus({preventScroll:true})'));
   });
   await test('专注去外框、三件套铁边收边，手绘组件用 sketchy 纸张描边',async()=>{
     assert(html.includes('f=a*.008'));
@@ -382,7 +441,7 @@ async function test(name,fn){
     assert(html.includes('onclick="openPoemForm()"'));
     assert(html.includes('<select id="pTarget" required>'));
     assert(!html.includes('id="pSecondWindow"'));
-    assert(!html.includes('id="pFirst"')&&!html.includes('id="pSecond"')&&html.includes('诗句来源：内置诗库'));
+    assert(!html.includes('id="pFirst"')&&!html.includes('id="pSecond"')&&html.includes('诗句来源：内置诗库')&&html.includes('七言'));
     assert(!formOf('signin').includes('sPoemMode'));
     run("openPoemForm()");
     assert.strictEqual(element('#pName').value,'群诗词签到');
@@ -521,7 +580,11 @@ async function test(name,fn){
       const input=form.match(new RegExp('<input\\b[^>]*id="'+id+'"[^>]*>'))[0];
       for(const attr of ['type="number"','value="'+value+'"','min="'+min+'"','max="'+max+'"','step="'+step+'"','required'])assert(input.includes(attr));
     }
-    for(const text of ['按钮/命令完成或验证提交后','先等待结果判断前延迟','持续轮询最终回复','不是等一次就判断','本日不自动重发'])assert(form.includes(text));
+    for(const text of ['按钮/命令完成或验证提交后','先等待结果判断前延迟','持续轮询最终结果','不是等一次就判断','本日不自动重发'])assert(form.includes(text));
+    assert(form.includes('<label for="sResultMode">结果判定依据</label>'));
+    assert(form.includes('<option value="auto" selected>新回复 + 消息/按钮变化（推荐）</option>'));
+    assert(form.includes('<option value="reply">只看机器人新回复</option>'));
+    assert(form.includes('未变化的旧按钮不会误判'));
   });
   await test('结果等待新建及关闭取消恢复零秒和三十秒默认值',async()=>{
     for(const reset of ["cancelAutoEdit('signin')","closeAutoForm('signin');openAutoForm('signin')"]){
@@ -554,9 +617,21 @@ async function test(name,fn){
       for(const id of ['#sIsChat','#sClickBtn'])element(id).checked=true;element('#sRecognitionMode').value='captcha';
       let request;context.api=async(p,o)=>{request=[p,o];return {}};await run("saveAuto('signin')");
       assert.strictEqual(request[0],editing?'/api/autos/42':'/api/autos');assert.strictEqual(request[1].method,editing?'PUT':'POST');
-      const expected={type:'signin',name:'完整任务',target:'@dummy_bot',command:'/checkin',icon_url:'https://dummy.invalid/icon.png',is_chat:1,win_start:'09:00',win_end:'10:00',signin_independent:0,signin_second_enabled:0,signin_second_start:'12:00',signin_second_end:'12:30',click_btn:1,btn_text:'签到',btn_emoji:'✅',click_times:3,click_interval:500,refresh_buttons:0,button_mode:'script',popup_success_kw:'',popup_fail_kw:'',command_delay:0,button_delay:2.7,result_delay:delay,result_timeout:timeout,success_kw:'成功',fail_kw:'明确失败',points_pat:'积分:(\\d+)',retries:0,signin_recognition_mode:'captcha',signin_image_prompt:run('DEFAULT_SIGNIN_IMAGE_PROMPT'),signin_image_action:'reply',signin_captcha_source:'image',signin_captcha:1};
+      const expected={type:'signin',name:'完整任务',target:'@dummy_bot',command:'/checkin',icon_url:'https://dummy.invalid/icon.png',is_chat:1,win_start:'09:00',win_end:'10:00',signin_independent:0,signin_second_enabled:0,signin_second_start:'12:00',signin_second_end:'12:30',click_btn:1,btn_text:'签到',btn_emoji:'✅',click_times:3,click_interval:500,refresh_buttons:0,button_mode:'script',popup_success_kw:'',popup_fail_kw:'',command_delay:0,button_delay:2.7,result_delay:delay,result_timeout:timeout,result_mode:'auto',success_kw:'成功',fail_kw:'明确失败',points_pat:'积分:(\\d+)',retries:0,signin_recognition_mode:'captcha',signin_image_prompt:run('DEFAULT_SIGNIN_IMAGE_PROMPT'),signin_image_action:'reply',signin_captcha_source:'image',signin_captcha:1};
       if(editing)expected.enabled=0;assert.deepStrictEqual(JSON.parse(request[1].body),expected);
     }
+  });
+  await test('签到卡片提供批量补签入口并走专用接口',async()=>{
+    assert(html.includes('onclick="retryFailedSignins()"'));
+    assert(html.includes("api('/api/autos/signin-retry',{method:'POST'"));
+    assert(html.includes('今天已经成功的任务会自动跳过'));
+    assert(html.includes('正在执行的任务不会重复提交'));
+  });
+  await test('结果判定模式默认自动并保留仅新回复选择',async()=>{
+    editSignin({});assert.strictEqual(element('#sResultMode').value,'auto');
+    editSignin({result_mode:'reply'});assert.strictEqual(element('#sResultMode').value,'reply');
+    prepareSignin({'#sResultMode':'reply'});let request;context.api=async(p,o)=>{request=[p,o];return {}};await run("saveAuto('signin')");
+    assert.strictEqual(JSON.parse(request[1].body).result_mode,'reply');
   });
   await test('结果等待拒绝越界非有限数及错误步进且不发送请求',async()=>{
     let sent=0;context.api=async()=>{sent++;return {}};
@@ -745,9 +820,26 @@ async function test(name,fn){
     context.api=async()=>({current:'1.0.4',running:false,ok:true});await run('pollUpd()');
     assert.strictEqual(intervals.size,0);assert(element('#updInfo').innerHTML.includes('健康检查已通过'));
   });
+  await test('更新完成自动刷新且更新期间 520–524 不报错',async()=>{
+    assert(js.includes("tgp_update_pending_until")&&js.includes('scheduleUpdateReload'),'更新中要记录待恢复窗口并在成功后刷新');
+    assert(js.includes('resumeUpdateWatch')&&js.includes('_tgp_refresh'),'刷新要带缓存穿透参数，并在页面重开后恢复观察');
+    assert(js.includes("status>=520&&status<=524"),'Cloudflare 520–524 要识别为暂时状态');
+    const pending=Date.now()+60000;
+    const ctx=vm.createContext({Date,Number,String,Error,JSON,localStorage:{getItem:k=>k==='tgp_service_pending_until'?String(pending):null}});
+    vm.runInContext("function updServicePending(){try{const until=Number(localStorage.getItem('tgp_service_pending_until')||0);return Number.isFinite(until)&&until>Date.now()}catch(e){return false}};"+slice('function apiErrorMessage(data,status){','async function api('),ctx);
+    assert.strictEqual(ctx.apiErrorMessage({},521),'服务正在重启，稍候会自动恢复');
+    assert.strictEqual(ctx.apiErrorMessage({},400),'请求失败 400，请稍后重试');
+  });
   await test('重启中临时请求失败仍保持轮询',async()=>{
     context.api=async()=>({current:'1.0.4',running:true});await run('loadUpd(false)');
     context.api=async()=>{throw new Error('暂时重启')};await run('pollUpd()');assert.strictEqual(intervals.size,1);
+  });
+  await test('Docker 修复卡展示自检结果且不会隐藏匿名卷命令',async()=>{
+    assert(html.includes('dockerRepairCard')&&html.includes('一键同步停机配置'),'设置页要有 Docker 修复入口');
+    assert(js.includes('loadDockerRepair')&&js.includes('repairDockerSupervisor'),'设置打开要加载自检，修复按钮要可用');
+    assert(js.includes("api('/api/docker/repair'")&&js.includes("action:'supervisor'"),'修复必须走后端接口');
+    assert(js.includes('匿名卷')&&js.includes('dockerRepairCmd'),'匿名卷要显示并复制后端给出的宿主机迁移命令');
+    assert(js.includes('dockerRepairCopy')&&js.includes('copyDockerRepairCommand'),'命令要能复制');
   });
   await test('检查更新失败不会被吞掉且恢复按钮',async()=>{
     context.api=async()=>{throw new Error('mock network error')};
@@ -755,7 +847,7 @@ async function test(name,fn){
     assert.strictEqual(element('#updCheck').disabled,false);
   });
   await test('AI API 已移到设置，自动化 AI 测试卡不包含密钥表单',async()=>{
-    const captcha=html.slice(html.indexOf('>能力测试<'),html.indexOf('id="aCntSign"'));
+    const captcha=html.slice(html.indexOf('>测能力<'),html.indexOf('id="aCntSign"'));
     const settings=html.slice(html.indexOf('<section id="tab-settings">'),html.indexOf('</section>',html.indexOf('<section id="tab-settings">')));
     for(const id of ['aiProvidersList','aiProviderAdd','aiProviderNote','aiProviderBase','aiProviderKey','aiProviderModel'])assert(settings.includes('id="'+id+'"'));
     assert(settings.includes('type="password" id="aiProviderKey"'));
@@ -891,7 +983,7 @@ async function test(name,fn){
     assert(element('#captchaTestResult').textContent.includes('使用通道：AI'));
   });
   await test('自动化 AI 测试可切换图片识别、自定义提示词并选择 API',async()=>{
-    assert(html.includes('>能力测试<')&&html.includes('data-ai-test-mode="captcha"')&&html.includes('data-ai-test-mode="image"')&&html.includes('data-ai-test-mode="poem"'));
+    assert(html.includes('>测能力<')&&html.includes('data-ai-test-mode="captcha"')&&html.includes('data-ai-test-mode="image"')&&html.includes('data-ai-test-mode="poem"'));
     context.providerFixture=[{id:'0123456789abcdef',note:'主线路',enabled:true},{id:'aaaaaaaaaaaaaaaa',note:'停用线路',enabled:false}];run("aiProviders=providerFixture;aiTestProviderSel=new Set(['aaaaaaaaaaaaaaaa']);renderAITestProviders()");assert.strictEqual(run('aiTestProviderSel.size'),0);assert(!element('#aiTestProviders').innerHTML.includes('停用线路'));
     selectImage();run("setAITestMode('image');aiTestProviderSel=new Set(['0123456789abcdef'])");element('#aiTestImagePrompt').value='识别并只输出物体名称';let body;
     context.api=async(_p,o)=>{body=JSON.parse(o.body);return {ok:true,text:'苹果',channel:'ai',errors:[],elapsed_ms:12}};
@@ -945,11 +1037,33 @@ async function test(name,fn){
     assert.strictEqual(sent[0],'/api/game-tasks');
     assert.strictEqual(sent[1].chat,'-1001234567890');
     assert.strictEqual(sent[1].sender_filter,'@hsuys_bot');
+    assert.strictEqual(sent[1].answer_mode,'poem');
     assert(!element('#gameForm').classList.contains('show'));
   });
+  await test('群游戏可从古诗填空切换为从众跟答并只保存单字模式',async()=>{
+    context.api=async(p,o)=>{if(p==='/api/game-tasks'&&(!o||!o.method))return {items:[]};return {ok:true,id:8}};
+    await run('loadGameTasks()');
+    run('openGameForm()');
+    element('#gChat').value='-1001234567890';
+    element('#gKeyword').value='猜字游戏开始';
+    element('#gAnswerMode').value='crowd';
+    run("setGameMode('crowd')");
+    assert(element('#gPromptLabel').classList.contains('hidden')&&element('#gPrompt').classList.contains('hidden'));
+    assert(element('#gWaitLabel').classList.contains('hidden')&&element('#gWait').disabled);
+    assert(element('#gDefendLabel').classList.contains('hidden'));
+    assert.strictEqual(element('#gWaitTimeoutLabel').textContent,'观察时长（秒）');
+    element('#gDefend').checked=true;element('#gWait').checked=true;
+    let sent;context.api=async(p,o)=>{sent=[p,JSON.parse(o.body)];return {ok:true}};
+    await run('saveGameTask()');
+    assert.strictEqual(sent[1].answer_mode,'crowd');
+    assert.strictEqual(sent[1].wait_others,0);
+    assert.strictEqual(sent[1].defend_ai,0);
+    run("setGameMode('poem')");
+    assert(!element('#gPrompt').classList.contains('hidden')&&!element('#gWait').disabled);
+  });
   await test('群游戏卡片含古诗填空任务与可信出题人配置',async()=>{
-    assert(html.includes('id="gameCard"')&&html.includes('自动识别被遮住的字'));
-    for(const id of ['gChat','gChatSearch','gKeyword','gSender','gDelay','gPrompt','gDefend','gEnabled'])assert(html.includes('id="'+id+'"'));
+    assert(html.includes('id="gameCard"')&&html.includes('从众跟答'));
+    for(const id of ['gChat','gChatSearch','gKeyword','gSender','gDelay','gPrompt','gDefend','gEnabled','gAnswerMode','gAnswerModeSeg'])assert(html.includes('id="'+id+'"'));
     assert(html.includes('/api/game-tasks'));
     context.api=async(p)=>{if(p==='/api/game-tasks')return {items:[{id:3,subtype:'poem',chat:'-100123',trigger_kw:'猜字游戏开始',sender_filter:'@hsuys_bot',reply_delay:1,defend_ai:1,enabled:1,total:2,last_status:'success',last_detail:'西（ocr）'}]};return {ok:true}};
     await run('loadGameTasks()');
@@ -1140,6 +1254,9 @@ async function test(name,fn){
     assert(html.includes('function liqGuard(e)')&&html.includes('function liqUp()'));
     assert(html.includes('S.drop={x:tx,y:ty'));
     assert(html.includes("bar.classList.add('liquid-paint')")&&html.includes('uBlob2'));
+    assert(!html.includes('backdrop-filter:none!important;-webkit-backdrop-filter:none!important;box-shadow:none!important'));
+    assert(html.includes('float sa=sh*sh*(0.20*(1.0-uDark)+0.10*uDark);'));
+    assert(!html.includes('float ang=sin(p.x*0.014+p.y*0.011+uTime*0.5);'));
     assert(!html.includes('.tabbar.liquid-on .tb{')&&!html.includes('.tb.liquid'));
   });
   await test('自定义表单只提供最新六类步骤、严格JSON和移动触控约束',async()=>{
@@ -1150,7 +1267,7 @@ async function test(name,fn){
   });
   await test('手动、秒级定时和监听群触发完整往返',async()=>{
     ex("setCustomTrigger('{\"mode\":\"manual\"}')");assert.deepStrictEqual(copy(ex('buildCustomTrigger()')),{mode:'manual'});
-    const schedule={mode:'schedule',at:'2026-12-03T09:08:07'};app.fixture=schedule;ex('setCustomTrigger(JSON.stringify(fixture))');assert.strictEqual(q('#cTriggerDate').value,'2026-12-03');assert.strictEqual(q('#cTriggerTime').value,'09:08');assert.strictEqual(q('#cTriggerSecond').value,'07');assert.deepStrictEqual(copy(ex('buildCustomTrigger()')),schedule);
+    const schedule={mode:'schedule',at:'2026-12-03T09:08:07'};app.fixture=schedule;ex('setCustomTrigger(JSON.stringify(fixture))');assert.strictEqual(q('#date').value,'2026-12-03');assert.strictEqual(q('#time').value,'09:08:07');assert.deepStrictEqual(copy(ex('buildCustomTrigger()')),schedule);
     const group={mode:'group',groups:['-1001','-1002'],sender:'bot',logic:'all',text:'开放.*注册',text_regex:true,button:'立即注册',button_regex:false,cooldown:45};app.fixture=group;ex('setCustomTrigger(JSON.stringify(fixture))');assert.deepStrictEqual(copy(ex('[...autoGroupSel.custom]')),group.groups);assert.deepStrictEqual(copy(ex('buildCustomTrigger()')),group);
     assert(!q('#cTriggerGroupFields').classList.contains('hidden'));assert(q('#cTriggerScheduleFields').classList.contains('hidden'));
   });
@@ -1173,11 +1290,12 @@ async function test(name,fn){
     assert.throws(()=>ex("parseSteps(JSON.stringify(Array.from({length:51},()=>({t:'wait',ms:0}))))"),/50/);
     ex("setVisualSteps(JSON.stringify(Array.from({length:50},()=>({t:'wait',ms:0}))));fillStep('wait')");assert.strictEqual(JSON.parse(q('#cSteps').value).length,50);
   });
-  await test('三个模板都确认替换，注册链接模板使用触发变量和凭证',async()=>{
+  await test('四个模板都确认替换，注册链接模板使用触发变量和凭证',async()=>{
     ex("setVisualSteps(JSON.stringify([{t:'wait',ms:1}]))");q('#stepTemplate').value='basic';const before=q('#cSteps').value;app.window.confirm=()=>false;ex('applyStepTemplate()');assert.strictEqual(q('#cSteps').value,before);
     app.window.confirm=()=>true;ex('applyStepTemplate()');assert.deepStrictEqual(JSON.parse(q('#cSteps').value).map(step=>step.t),['send','wait','click','wait_reply']);assert.deepStrictEqual(copy(ex('buildCustomTrigger()')),{mode:'manual'});
     q('#stepTemplate').value='registration';ex('applyStepTemplate()');const registration=q('#cSteps').value;assert(registration.includes('{trigger.bot}')&&registration.includes('{trigger.payload}')&&registration.includes('{credential.user}')&&registration.includes('{credential.secret}'));assert.strictEqual(copy(ex('buildCustomTrigger()')).mode,'group');assert.strictEqual(q('#cTarget').value,'{trigger.bot}');
     q('#stepTemplate').value='scheduled';ex('applyStepTemplate()');assert.strictEqual(copy(ex('buildCustomTrigger()')).mode,'schedule');assert(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/.test(copy(ex('buildCustomTrigger()')).at));
+    q('#stepTemplate').value='miniapp';ex('applyStepTemplate()');const mini=JSON.parse(q('#cSteps').value);assert.deepStrictEqual(mini.map(step=>step.t),['miniapp_open','wait_cf','browser_click','browser_wait_result']);assert.strictEqual(mini[0].bot,'target');assert.strictEqual(q('#cTarget').value,'@holivator_bot');assert.strictEqual(copy(ex('buildCustomTrigger()')).mode,'manual');
   });
   await test('自定义任务精确保存触发与步骤，凭证只通过独立POST发送',async()=>{
     ex("cancelAutoEdit('custom');editAutoAccount=accountContext()");q('#cName').value='凭证流程';q('#cTarget').value='{trigger.bot}';q('#cRetry').value='2';q('#cUser').value='测试用户';q('#cSecret').value='test-secret';
@@ -1280,6 +1398,8 @@ async function test(name,fn){
   });
   await test('账号标签纯文本，未登录默认隐藏，默认账号可清空移除，其他账号长按确认',async()=>{
     ex("accounts=[{id:'default',label:'<img src=x>',logged_in:false},{id:'work',label:'工作',logged_in:true}];selectedAccount='default';renderAccounts()");assert.strictEqual(q('#accountTop').children[0].textContent,'工作 · 在线');assert(!q('#accountDelete').disabled);
+    ex("accounts=[{id:'default',label:'历史默认',logged_in:false},{id:'a',label:'A',logged_in:true},{id:'b',label:'B',logged_in:true},{id:'c',label:'C',logged_in:true}];selectedAccount='a';renderAccounts();updateSettingsHub()");assert.strictEqual(q('#msetAccountVal').textContent,'3 个账号');
+    ex("accounts=[{id:'default',label:'历史默认',logged_in:false,phase:'error',error:'未找到登录会话，请重新登录'},{id:'a',label:'A',logged_in:true}];selectedAccount='default';renderAccounts()");assert(q('#accountStatus').textContent.includes('未找到登录会话，请重新登录'));
     let sent=0,holds=[];app.api=async()=>{sent++;return {}};app.holdConfirm=opts=>{holds.push(opts);return true};await ex("manageAccount('delete')");assert.strictEqual(sent,0);
     ex("selectedAccount='work';renderAccounts()");holds=[];await ex("manageAccount('delete')");assert.strictEqual(holds.length,1);assert(holds[0].label.includes('长按'));assert(holds[0].sub.includes('不可恢复'));assert.strictEqual(sent,0);
     ex("accounts=[{id:'default',label:'大号',logged_in:true},{id:'work',label:'工作',logged_in:true}];selectedAccount='default';renderAccounts()");assert.strictEqual(q('#accountTop').children[0].textContent,'大号 · 在线');assert(!q('#accountDelete').disabled);
@@ -1369,7 +1489,7 @@ async function test(name,fn){
   });
   await test('按钮三模式保存回填且只读试运行不要求确认',async()=>{
     for(const id of ['sButtonMode','sPopupSuccess','sPopupFail','trButtonMode','brButtonMode','lkButtonMode','crButtonMode'])assert(html.includes('id="'+id+'"'));
-    assert(html.includes('AI 模式')&&html.includes('AI 兜底')&&html.includes('脚本模式（默认）'));
+    assert(html.includes('AI 模式')&&html.includes('AI 兜底')&&html.includes('脚本模式'));
     ex("selectedAccount='replay';accountEpoch++;autos=[{id:61,type:'signin',name:'回放签到',enabled:1,target:'@bot',button_mode:'fallback'}];autoReplayBusy.clear();autoReplayResults.clear()");
     const requests=[];app.api=async(p,o)=>{requests.push([p,o]);return {ok:true,dry_run:true,task:'回放签到',type:'signin',button_mode:'fallback',plan:['发送签到指令','按fallback模式选择按钮'],sources:[{target:'@bot',messages:[{id:8,text:'请选择功能',buttons:['Check now'],script_match:'',ai_needed:true,trigger_match:null}]}],notice:'只读试运行未发送消息、未点击按钮、未调用 AI'}};
     await ex("replayAuto(61,accountContext())");assert.strictEqual(requests[0][0],'/api/autos/61/replay');assert.strictEqual(requests[0][1].method,'POST');assert(ex('autoReplayResults.get(61)').includes('执行时需要 AI'));assert(ex('autoReplayResults.get(61)').includes('未调用 AI'));assert.strictEqual(ex('autoReplayBusy.size'),0);
@@ -1514,6 +1634,25 @@ async function test(name,fn){
     app.iconTask.icon_url='https://dummy.invalid/picture.png';ex('autos=[iconTask];editAutoItem(42)');q('#sIconUrl').value='https://dummy.invalid/new.png';await ex("saveAuto('signin')");
     assert.strictEqual(requests[1][0],'/api/autos/42');assert.strictEqual(requests[1][1].method,'PUT');assert.strictEqual(requests[1][1]._account.id,'default');assert.strictEqual(JSON.parse(requests[1][1].body).icon_url,'https://dummy.invalid/new.png');assert.strictEqual(JSON.parse(requests[1][1].body).enabled,0);
   });
+  await test('任务卡不再放改图标入口，编辑窗口头部可设置图标',async()=>{
+    ex("selectedAccount='default';accountEpoch++;openedAutoIds.clear();accounts=[{id:'default',label:'当前账号'}];iconsLoaded=true;iconItems=[]");
+    app.iconCard={id:77,type:'keepalive',name:'群聊保号',target:'@dummy',enabled:1};
+    ex("autos=[iconCard];renderAutoList('keepalive')");
+    const markup=q('#aListKeep').innerHTML;
+    assert(!markup.includes('data-auto-action="icon"'),'任务卡头像不能再是图标编辑按钮，避免误触');
+    assert(!markup.includes('>改图标</button>'),'任务操作行不再挤入改图标按钮');
+    assert(markup.includes('task-icon-static'),'任务卡头像只负责展示');
+    assert(js.includes('installEditTaskIconButtons()'),'页面加载时要把图标入口装进任务编辑窗口');
+    assert(js.includes('openEditTaskIcon(type)'),'编辑窗口头部的图标按钮要按任务类型打开图标库');
+    ex("editAuto=iconCard;editAutoAccount=accountContext()");
+    let requests=[];app.api=async(p,o)=>{requests.push([p,o]);const body=JSON.parse(o.body);return {ok:true,icon_url:body.icon_url}};
+    ex("openEditTaskIcon('keepalive')");assert.strictEqual(q('#iconClear').style.display,'');
+    await ex("iconPickerApply('https://dummy.invalid/keep.png')");
+    assert.strictEqual(requests[0][0],'/api/autos/77/icon');assert.strictEqual(requests[0][1].method,'POST');assert.strictEqual(JSON.parse(requests[0][1].body).icon_url,'https://dummy.invalid/keep.png');assert.strictEqual(ex('autos[0].icon_url'),'https://dummy.invalid/keep.png');
+    await ex("saveTaskIcon(77,'')");
+    assert.strictEqual(JSON.parse(requests[1][1].body).icon_url,'');assert.strictEqual(ex('autos[0].icon_url'),'');
+    ex("editAuto=null;syncEditTaskIconButtons()");
+  });
   await test('脚本数据相对URL凭据控制字符及HTML注入图标全部拒绝保存',async()=>{
     let sent=0;app.api=async()=>{sent++;return {}};
     for(const url of ['javascript:alert(1)','data:image/svg+xml,<svg/>','//dummy.invalid/a','/image.png','https://user:pass@dummy.invalid/a','https://dummy.invalid/\nscript','https://dummy.invalid/\" onerror=alert(1)','https://dummy.invalid/<svg>','https://dummy.invalid/\\evil']){
@@ -1527,9 +1666,18 @@ async function test(name,fn){
     img.listeners.error();assert.strictEqual(box.children.length,0);assert.strictEqual(box.textContent,'<');
     const bad=ex("makeTaskIcon('Alpha','javascript:alert(1)')");assert.strictEqual(bad.textContent,'A');assert.strictEqual(bad.children.length,0);
   });
-  await test('图标选择必须显式加载，不自动请求JSON，名称URL只通过DOM赋值',async()=>{
+  await test('设置入口进入即刷新图标库/工作方式/服务器摘要',async()=>{
+    ex("iconLibraries=[];iconLibrariesLoaded=false;updateSettingsHub()");assert.strictEqual(q('#msetIconVal').textContent,'TFEL');
+    ex("iconLibraries=[{id:'tfel',name:'TFEL',enabled:true},{id:'off',name:'备用',enabled:false}];iconLibrariesLoaded=true;updateSettingsHub()");assert.strictEqual(q('#msetIconVal').textContent,'TFEL');
+    ex("iconLibraries=[{id:'tfel',name:'TFEL',enabled:true},{id:'x',name:'备用',enabled:true}];updateSettingsHub()");assert.strictEqual(q('#msetIconVal').textContent,'TFEL、备用');
+    assert(html.includes('/api/ai/ops/summary')&&html.includes('loadOpsSummary();'),'设置页加载工作方式摘要');
+    assert(html.includes('loadServerSummary();'),'设置页加载服务器状态摘要');
+    assert(html.includes('if(!iconLibrariesLoaded&&!iconLibrariesBusy)loadIconLibraries();'),'设置页只加载图标库配置，不加载图标');
+    ex("iconLibraries=[];iconLibrariesLoaded=false;updateSettingsHub()");
+  });
+  await test('图标选择打开时自动加载已启用图标库，名称URL只通过DOM赋值',async()=>{
     let sent=0;app.api=async()=>{sent++;return {libraries:[{id:'lib1',name:'默认',enabled:true}],icons:[{name:"');bad();//<img>",url:'https://dummy.invalid/a.png',library_id:'lib1'}],errors:[]}};
-    ex("cancelAutoEdit('signin');openAutoForm('signin');iconsLoaded=false;iconItems=[];openIconPicker()");assert.strictEqual(sent,0);await ex('loadIcons()');assert.strictEqual(sent,1);
+    ex("cancelAutoEdit('signin');openAutoForm('signin');iconsLoaded=false;iconItems=[];openIconPicker()");await new Promise(r=>setTimeout(r,20));assert.strictEqual(sent,1);
     const choice=q('#iconGrid').children[0];assert.strictEqual(choice.children[1].textContent,"');bad();//<img>");assert(!choice.onclick);
     choice.listeners.click();assert.strictEqual(q('#sIconUrl').value,'https://dummy.invalid/a.png');assert(!q('#iconPicker').classList.contains('show'));assert(q('#af-signin').classList.contains('show'));
   });
@@ -1648,8 +1796,8 @@ async function test(name,fn){
     assert(html.includes('loadLearningFilter()'));
     assert(html.includes('/api/ai/flock/learning-filter'));
     assert(html.includes('memoryPinned'));
-    assert(html.includes('只看已固定'));
-    assert(html.includes('只看未固定'));
+    assert(html.includes('已固定'));
+    assert(html.includes('未固定'));
     assert(html.includes('pinned_count'));
     assert(html.includes('把这段记忆钉住'));
     assert(html.includes('peopleNormalEnabled'));
@@ -1739,9 +1887,9 @@ async function test(name,fn){
   });
   await test('总览驾驶舱渲染今日执行、接下来任务和系统状态',async()=>{
     ex("selectedAccount='dash-a';accountEpoch++");
-    const dashboardMock={today:{success:12,failed:2,pending:1,total:15,success_rate:85.7,running:1,queued:0,prev:{success:7,failed:3,total:10,success_rate:70},last_failure:{task_id:7,name:'主号签到',ts:1795902000,error:'按钮未找到',category:'button',category_label:'按钮不匹配'}},upcoming:[{id:1,name:'主号签到',type:'signin',type_label:'签到',target:'@SignBot',next_run_at:1795905600,running:false,queued:false},{id:2,name:'群聊保号',type:'keepalive',type_label:'群聊保号',target:'Emby 群',next_run_at:1795912800,running:false,queued:false}],health:{open:2,failed_events:5,days:7,categories:[{key:'button',label:'按钮不匹配',count:1},{key:'timeout',label:'等待超时',count:1}],issues:[{id:7,name:'主号签到',type:'signin',type_label:'签到',status:'failed',running:false,queued:false,retry_count:2,retry_limit:3,last_attempt:1795902000,last_failure_ts:1795902000,fail_count:4,error:'按钮未找到',category:'button',category_label:'按钮不匹配',hint:'核对按钮匹配',can_retry:true,can_confirm:true,history:[{ts:1795902000,error:'按钮未找到',category:'button',category_label:'按钮不匹配'},{ts:1795898400,error:'等待超时',category:'timeout',category_label:'等待超时'}]},{id:8,name:'晚间红包',type:'redpacket',type_label:'红包',status:'unconfirmed',running:false,queued:false,retry_count:1,retry_limit:2,last_attempt:1795901800,last_failure_ts:1795901800,fail_count:1,error:'等待超时',category:'timeout',category_label:'等待超时',hint:'检查机器人',can_retry:true,can_confirm:false}]},ai:{used:900,limit:1000,warning:true,paused:false},session:{logged_in:true,phase:'ready',error:''},backup:{enabled:true,mode:'统一上传',time:'03:30',last_run:'2026-11-29 03:30',last_error:''},now:'2026-11-29 09:00'};
+    const dashboardMock={today:{success:12,failed:2,pending:1,total:15,success_rate:85.7,running:1,queued:0,prev:{success:7,failed:3,total:10,success_rate:70},last_failure:{task_id:7,name:'主号签到',ts:1795902000,error:'按钮未找到',category:'button',category_label:'按钮不匹配'}},upcoming:[{id:1,name:'主号签到',type:'signin',type_label:'签到',target:'@SignBot',next_run_at:1795905600,running:false,queued:false},{id:2,name:'群聊保号',type:'keepalive',type_label:'群聊保号',target:'Emby 群',next_run_at:1795912800,running:false,queued:false},{id:3,name:'Emby 小号',type:'emby',type_label:'观看保号',target:'',next_run_at:1795916400,running:false,queued:true}],health:{open:2,failed_events:5,days:7,categories:[{key:'button',label:'按钮不匹配',count:1},{key:'timeout',label:'等待超时',count:1}],issues:[{id:7,name:'主号签到',type:'signin',type_label:'签到',status:'failed',running:false,queued:false,retry_count:2,retry_limit:3,last_attempt:1795902000,last_failure_ts:1795902000,fail_count:4,error:'按钮未找到',category:'button',category_label:'按钮不匹配',hint:'核对按钮匹配',can_retry:true,can_confirm:true,history:[{ts:1795902000,error:'按钮未找到',category:'button',category_label:'按钮不匹配'},{ts:1795898400,error:'等待超时',category:'timeout',category_label:'等待超时'}]},{id:8,name:'晚间红包',type:'redpacket',type_label:'红包',status:'unconfirmed',running:false,queued:false,retry_count:1,retry_limit:2,last_attempt:1795901800,last_failure_ts:1795901800,fail_count:1,error:'等待超时',category:'timeout',category_label:'等待超时',hint:'检查机器人',can_retry:true,can_confirm:false}]},ai:{used:900,limit:1000,warning:true,paused:false},session:{logged_in:true,phase:'ready',error:''},backup:{enabled:true,mode:'统一上传',time:'03:30',last_run:'2026-11-29 03:30',last_error:''},now:'2026-11-29 09:00'};
     const requests=[];app.api=async(p,o)=>{requests.push([p,o]);assert.strictEqual(p,'/api/dashboard?days=7');assert.strictEqual(o._account.id,'dash-a');return copy(dashboardMock)};
-    await ex('loadDashboard(true)');assert.strictEqual(q('#dashOk').textContent,'12');assert.strictEqual(q('#dashFail').textContent,'2');assert(q('#dashTodaySub').textContent.includes('85.7%'));assert(q('#dashTodaySub').innerHTML.includes('dash-trend up'));assert(q('#tbLogBadge').textContent==='2');assert(q('#dashNext').innerHTML.includes('主号签到'));assert(q('#dashNext').innerHTML.includes('data-cd="'));assert(q('#dashNext').innerHTML.includes('dash-cd'));assert(q('#healthList').innerHTML.includes('按钮不匹配'));assert(q('#healthList').innerHTML.includes('晚间红包'));assert(q('#healthList').innerHTML.includes('data-health-history'));assert(q('#healthList').innerHTML.includes('data-health-history-box'));assert(q('#sysTokens').textContent.includes('900'));assert(q('#sysBackup').textContent.includes('统一上传'));assert.strictEqual(requests.length,1);
+    await ex('loadDashboard(true)');assert.strictEqual(q('#dashOk').textContent,'12');assert.strictEqual(q('#dashFail').textContent,'2');assert(q('#dashTodaySub').textContent.includes('85.7%'));assert(q('#dashTodaySub').innerHTML.includes('dash-trend up'));assert(q('#tbLogBadge').textContent==='2');assert(q('#dashNext').innerHTML.includes('主号签到'));assert(q('#dashNext').innerHTML.includes('data-cd="'));assert(q('#dashNext').innerHTML.includes('dash-cd'));assert(q('#healthList').innerHTML.includes('按钮不匹配'));assert(q('#healthList').innerHTML.includes('晚间红包'));assert(q('#healthList').innerHTML.includes('data-health-history'));assert(q('#healthList').innerHTML.includes('data-health-history-box'));assert(q('#sysTokens').textContent.includes('900'));assert(q('#sysBackup').textContent.includes('统一上传'));assert(q('#dashNext').innerHTML.includes('Emby 小号'));assert(q('#dashNext').innerHTML.includes('观看保号'));assert(q('#dashNext').innerHTML.includes('排队'));assert.strictEqual(requests.length,1);
   });
   await test('任务健康分类筛选和重试提交只带任务与动作',async()=>{
     ex("selectedAccount='dash-b';accountEpoch++");
@@ -1821,7 +1969,8 @@ async function test(name,fn){
     const link='href="https://github.com/MakkaPakka518/TG-Persona" target="_blank" rel="noopener noreferrer"';
     assert(html.includes('class="lg-ico lg-star" id="lgStar"'));
     assert(!html.includes('>Star'));
-    assert.strictEqual(html.split(link).length-1,3);
+    // 3 个点星入口 + 页脚 AGPL 源码入口
+    assert.strictEqual(html.split(link).length-1,4);
     assert.strictEqual(html.split('onclick="starRepoHint()"').length-1,3);
     assert(html.includes('function starRepoHint(){')&&html.includes('点右上角 Star 就能点亮'));
     assert(html.includes('.lg-star:hover{color:#e3b341')&&html.includes('.pv-actions{position:fixed'));
@@ -1837,15 +1986,18 @@ async function test(name,fn){
     assert(html.includes('id="footTg" href="https://t.me/MakkaPakkaOvO"'));
     assert(html.includes('id="footGh" href="https://github.com/MakkaPakka518"'));
     assert(html.includes('id="footStar" href="https://github.com/MakkaPakka518/TG-Persona"')&&html.includes('onclick="starRepoHint()"'));
+    assert(html.includes('id="footLicense" href="https://github.com/MakkaPakka518/TG-Persona"')&&html.includes('AGPL-3.0 源码'));
+    assert(html.includes('.af-note a{color:inherit;text-decoration:none;border-bottom:1px dotted var(--dim)'));
     assert(html.includes('.app-foot{display:flex;flex-direction:column;align-items:center'));
     // 内容少的页面页脚也要贴底：main 纵向 flex + 弹性空档
     assert(html.includes('display:flex;flex-direction:column;min-height:calc(100dvh - var(--hdr-h,78px))'));
     assert(html.includes('.af-spacer{flex:1 1 auto;min-height:44px}'));
     // 登录页项目名：色散拼合动画
     assert(html.includes('<span class="lg-wm" id="lgWm">'));
+    assert(html.includes('id="brandWordmark"') && html.includes('href="#brandWordmark"'));
     assert(html.includes('function chromaticAssemble('));
     assert(html.includes("chromaticAssemble($('#lgWm'),$('#lgDot'))"));
-    assert(html.includes('<span class="lg-wm" id="pvWm">TG PERSONA</span>'));
+    assert(html.includes('<span class="lg-wm" id="pvWm">'));
     assert(html.includes("chromaticAssemble($('#pvWm'),$('#pvDot'))"));
     // uiverse 组件移植：开关发光 / 按钮霓虹 / 聚焦环 / ghost 扫光 / AI 试跑光球
     assert(html.includes('0 0 16px -1px var(--tg-glow)'));
@@ -1858,17 +2010,68 @@ async function test(name,fn){
     assert(html.includes('function kaHudSync(live)'));
     assert(html.includes('kaHudSync(live);'));
     assert(html.includes("live.mode==='probe'"));
+    // 保活中心自动任务控制台：任务名标题、统一四字步骤、无时间档位和手动控制按钮
+    assert(html.includes('id="kaPlay"'));
+    assert(html.includes('id="kaModalTitle"'));
+    assert(html.includes('function kaPlaySync(live)'));
+    assert(html.includes('kaPlaySync(live);'));
+    ['准备观看','登录账号','连接服务','浏览片库','看详情页','加载播放',
+     '模拟弱网','开始播放','快进播放','断开播放','结尾操作','结束任务'].forEach(label=>{
+      assert(html.includes(`['${label}',`), '保活步骤缺少：'+label);
+    });
+    assert(html.includes("title.textContent=running?(live.account||'保活中心'):(kaPendingAccount||'保活中心')"));
+    assert(html.includes('class="ka-flow" id="kaFlow"'));
+    assert(html.includes('grid-template-columns:repeat(4,minmax(0,1fr))'),'保活步骤要按 4 列 3 行排布');
+    assert(html.includes('var KA_INTRO_MS=10000,KA_OUTRO_MS=5000'),'启动预演 10 秒、收尾 5 秒');
+    assert(html.includes('function kaPlayIntro(account,item,accountData)'));
+    assert(html.includes('function kaIntroStates(a,idx)'));
+    assert(html.includes('function kaBridge(account,item,accountData)'));
+    assert(html.includes("kaBridge(account.name||'当前任务',introItem,account)"));
+    assert(html.includes("pctBox.innerHTML='0<i>%</i>'")&&html.includes("bar.style.width='0%'"),'预演只能走步骤，不能推进度条');
+    assert(html.includes('kaPreviewStep=7')&&html.includes('kaFlowStates(live,preview)'),'播放要接续预演步骤');
+    assert(html.includes('!(previewFloor&&index<minStep)'),'预演已走完的可选步骤不能误判为跳过');
+    assert(html.includes('function kaStartOutro(account,item,endingAction)'));
+    assert(html.includes('function kaEndingLabel(action)'));
+    assert(html.includes('function kaScheduleStates(a)'));
+    assert(html.includes('function kaScheduleSync(a)'));
+    assert(html.includes('const optional=new Set([6,8])'));
+    assert(html.includes("if((index===6&&!weakOn)||(index===8&&!seekOn))state='skip';"));
+    assert(html.includes("label:index===10?kaEndingLabel(ending):item[0]"));
+    assert(html.includes("已观看 ${watched} / 本次任务 ${plan}"));
+    assert(html.includes("if(!live.running&&!kaIntro&&!kaOutro&&!kaPendingAccount&&sched.length)kaScheduleSync(sched[0]);"));
+    assert(html.includes("开始执行 '+embyFmt(a.next_run_at)"));
+    assert(html.includes("if(idx===3)return '正在打开剧集'"),'浏览片库时顶部显示通用打开剧集文案');
+    assert(html.includes("if(idx>=5&&idx<=8)return item?('正在播放：'+item)"),'加载播放后才显示正在播放');
+    assert(!html.includes('快速 · 25 秒'));
+    assert(html.includes('id="eWeakNet"')&&html.includes('id="eSeek"')&&html.includes('id="eEnding"'));
+    assert(html.includes('<option value="random">随机</option>')&&html.includes('<option value="mark">标记看完</option>'));
+    assert(html.includes('<option value="keep">保留进度</option>')&&html.includes('<option value="random">随机一种</option>'));
+    assert(!html.includes('id="eClean"'),'旧清除记录复选框应被结尾操作替代');
+    assert(html.includes("weak_net_mode:$('#eWeakNet').value"));
+    assert(html.includes("ending_action:$('#eEnding').value"));
+    assert(html.includes("$('#eEnding').value=a?(a.ending_action||(a.clean_userdata?'clean':'keep')):'keep';"),'新任务默认保留进度');
+    assert(!html.includes('id="kaLiveTitle"'));
     assert(html.includes('@media(min-width:901px) and (hover:hover)'));
     assert(html.includes('class="empty empty-wf"'));
     assert(html.includes('canvas.wf-empty'));
-    assert((html.match(/class="ctl-ico"/g)||[]).length===2);
+    assert((html.match(/class="ctl-ico"/g)||[]).length===3);
+    assert(html.includes('class="ctl-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="1.4"')&&html.includes('</svg>监听开关</div>'),'监听开关要有与相邻卡片一致的图标');
     assert(html.includes('.ctl-t .ctl-ico{width:17px;height:17px'));
     assert(html.includes('id="tbLogBadge"'));
     assert(html.includes('class="skl"'));
     assert(html.includes('@keyframes sklsh'));
     assert(html.includes('onclick="restartTour()"'));
     assert(html.includes('window.pcConfirm')&&html.includes('.tour-hole')&&html.includes('float-top'));
-    assert(html.includes('function tickCountdowns')&&html.includes('tgp_tour_done_v1'));
+    assert(html.includes('bottom:calc(102px + env(safe-area-inset-bottom))'),'回顶按钮要避开底栏并叠加手机安全区');
+    assert(html.includes('function prepareStep(step)')&&html.includes('goTab(step.tab)'),'引导每一步要先切到目标页签');
+    assert(html.includes("key:'autos'")&&html.includes("key:'theme'")&&html.includes("key:'notify'"),'引导要覆盖自动化、主题和更新通知');
+    assert(html.includes("split(',')")&&html.includes('openSettingsDetail(nodes[n])'),'多目标设置入口要能展开通知卡片');
+    assert(html.includes('.tour-a button{flex:1 1 0'),'引导底部按钮要等宽');
+    assert(html.includes('function tickCountdowns')&&html.includes('tgp_tour_done_v2'));
+    assert(!html.includes('tgp_tour_done_v1'),'2.8.5 必须让旧引导完成标记失效');
+    assert(html.includes("tour-skip').onclick=function(){finish(false)}"),'跳过不能标记引导完成');
+    assert(html.includes("e.key==='Escape')finish(false)"),'Esc 不能标记引导完成');
+    assert(html.includes("if(i>=tourSteps.length){finish(true);return}"),'只有最后一步才能标记完成');
     assert(html.includes('ctx.moveTo(cx,top)'));
     // uiverse 批次二：滑动分段 / 圆形勾选 / 胶囊提示 / 细进度 / 3D 统计卡
     assert(html.includes('.seg.segx .segx-hl{position:absolute'));
@@ -1914,11 +2117,142 @@ async function test(name,fn){
     assert.strictEqual(t.textContent,'已保存');
     assert(!t.classList.contains('grid'));
   });
+  await test('观看时长支持三种模式并在卡片显示周期累计',async()=>{
+    assert(html.includes('<select id="eDurMode" onchange="eDurModeSync()">'));
+    for(const mode of ['bytes','range','quota'])assert(html.includes(`<option value="${mode}">`),'缺少模式 '+mode);
+    assert(html.includes('id="eDurMin"')&&html.includes('id="eDurMax"'));
+    assert(html.includes('id="eQuotaDays"')&&html.includes('id="eQuotaMin"'));
+    assert(html.includes('function eDurModeSync()'));
+    assert(html.includes('function embyDurationText(a)'));
+    assert(html.includes('${esc(embyDurationText(a))}'),'账号卡要显示观看模式与累计');
+    assert(html.includes("观看任务：${win} 天 ${target} 分钟 · 已看 ${watched.toFixed(1)} 分钟"));
+    assert(html.includes("duration_mode:$('#eDurMode').value"));
+    assert(html.includes("dur_min_sec:Math.max(1,Number($('#eDurMin').value)||3)*60"));
+    assert(html.includes("quota_days:Math.max(1,Number($('#eQuotaDays').value)||14)"));
+    assert(html.includes('拉流上限是这个任务自己的'),'账号表单要说明上限按任务设置');
+    // 全局设置只留并发、重试和总时间范围，不再有拉流上限 / 观看时长
+    assert(!html.includes('id="kaCapCfg"'),'全局不应再有默认拉流上限');
+    assert(!html.includes('id="kaDurMode"'),'全局不应再有观看时长设置');
+    assert(html.includes("const body={concurrency:Number($('#kaConc').value)||1,retry_hours:Number($('#kaRetry').value)||4,"));
+    assert(html.includes("return cap+'MB';"),'卡片直接显示任务自己的上限');
+  });
+  await test('观看保号支持搜索指定影片并手动观看',async()=>{
+    const html=fs.readFileSync('web/index.html','utf8');
+    const js=fs.readFileSync('emby_keepalive.py','utf8');
+    const main=fs.readFileSync('main.py','utf8');
+    assert(html.includes('<div class="autof" id="embySearch">'),'要有搜索观看弹窗');
+    assert(html.includes('id="embySearchQ"')&&html.includes('id="embySearchResults"'));
+    assert(html.includes('data-emby-action="search"'),'账号卡要有搜索观看入口');
+    assert(html.includes("else if(action==='search')openEmbySearch(id);"));
+    assert(html.includes('function openEmbySearch(id,mode)')&&html.includes('function closeEmbySearch()'));
+    assert(html.includes('function searchEmbyItems()')&&html.includes('function playEmbySearchItem(btn)'));
+    assert(html.includes("'/search?q='+encodeURIComponent(q)+'&limit=100'"));
+    assert(html.includes('function runEmbyAccount(id,probe,btn,target)'));
+    assert(html.includes("item_id:target&&target.item_id?target.item_id:''"));
+    assert(js.includes('async def search_items(')&&js.includes('SearchTerm'));
+    assert(js.includes('async def _get_item(')&&js.includes('指定影片：'));
+    assert(js.includes('target_item=target_item'));
+    assert(main.includes('@app.get("/api/emby/accounts/{account_id}/search")'));
+    assert(main.includes('item_id=item_id, item_name=item_name'));
+  });
+  await test('观看保号搜索把同剧单集聚合为一部剧',async()=>{
+    const ctx=vm.createContext({esc:s=>String(s),kaDurationText:s=>String(s),embySearchMode:'play'});
+    vm.runInContext(slice('function embyIsStrmVersion(version){','function openEmbySearch(id,mode){'),ctx);
+    const groups=vm.runInContext(`embySearchGroups([
+      {id:'e1',type:'Episode',series:'斗破苍穹',series_id:'s1',episode_code:'S02E01',episode_title:'第 1 集',name:'斗破苍穹 S02E01'},
+      {id:'e2',type:'Episode',series:'斗破苍穹',series_id:'s1',episode_code:'S02E02',episode_title:'第 2 集',name:'斗破苍穹 S02E02'},
+      {id:'m1',type:'Movie',name:'沙丘2',display_name:'沙丘2',movie_key:'tmdb:42',versions:[{item_id:'m1',media_source_id:'ms1',quality:'1080p',size:5*1024*1024*1024,bitrate:8000000,codec:'h264',container:'mp4'}]},
+      {id:'m2',type:'Movie',name:'沙丘2',display_name:'沙丘2',movie_key:'tmdb:42',versions:[{item_id:'m2',media_source_id:'ms2',quality:'4K HDR',size:10*1024*1024*1024,bitrate:50000000,codec:'hevc',container:'mkv'}]}
+    ])`,ctx);
+    assert.strictEqual(groups.length,2,'同剧两集只应聚合出一个剧集组');
+    assert.strictEqual(groups[0].type,'series');
+    assert.strictEqual(groups[0].items.length,2);
+    assert.strictEqual(groups[1].type,'movie');
+    assert.strictEqual(groups[1].versions.length,2,'同一 ProviderId 的不同电影条目应合成多个版本');
+    const rendered=vm.runInContext('embySearchGroupHtml(embySearchGroups([{id:"e1",type:"Episode",series:"斗破苍穹",series_id:"s1",episode_code:"S02E01",episode_title:"第 1 集",name:"斗破苍穹 S02E01"}])[0],{s1:{poster:"data:image/jpeg;base64,x",status_label:"已完结",episode_count:26}})',ctx);
+    assert(rendered.includes('class="search-ep-grid"')&&rendered.includes('search-series-poster')&&rendered.includes('第1集'));
+    assert(rendered.includes('已完结')&&rendered.includes('共 26 集')&&rendered.includes('data:image/jpeg;base64,x'),'剧集卡要展示海报和集数');
+    assert(!rendered.includes('斗破苍穹 S02E01 · 斗破苍穹 S02E01'),'合集行不能重复剧名');
+    const cleaned=vm.runInContext('embySearchGroupHtml(embySearchGroups([{id:"e3",type:"Episode",series:"斗破苍穹",series_id:"s1",episode_code:"S02E03",episode_title:"斗破苍穹 S02E03",name:"斗破苍穹 S02E03",episode:3}])[0])',ctx);
+    assert(cleaned.includes('第3集'),'单集标题只剩剧名和集号时要显示第 N 集');
+    assert(!cleaned.includes('>斗破苍穹 S02E03<'),'单集标题不能重复剧名和集号');
+    const hundred=vm.runInContext('embySearchGroupHtml(embySearchGroups([{id:"e100",type:"Episode",series:"长剧",series_id:"s1",episode_code:"S01E100",episode_title:"第 100 集",name:"长剧 S01E100",episode:100}])[0])',ctx);
+    assert(hundred.includes('第100集'),'三位数集号要完整显示');
+    const episodeMulti=vm.runInContext('embySearchGroupHtml(embySearchGroups([{id:"e1",type:"Episode",series:"斗破苍穹",series_id:"s1",episode_code:"S02E01",episode_title:"第 1 集",name:"斗破苍穹 S02E01",versions:[{item_id:"e1",media_source_id:"ems4k",quality:"4K HDR",size:3*1024*1024*1024,bitrate:20000000,codec:"hevc",container:"mkv"},{item_id:"e1",media_source_id:"ems1080",quality:"1080p",size:900*1024*1024,bitrate:4000000,codec:"h264",container:"mp4"}]}])[0])',ctx);
+    assert(episodeMulti.includes('2 个版本'),'单集多版本要标出版本数');
+    assert(episodeMulti.includes('4K HDR')&&episodeMulti.includes('3.0 GB')&&episodeMulti.includes('20 Mbps'),'单集版本也要显示画质、体积和码率');
+    assert(episodeMulti.includes('data-search-source="ems4k"')&&episodeMulti.includes('data-search-source="ems1080"'),'单集每个版本按钮要带 MediaSourceId');
+    const strmOnly=vm.runInContext('embySearchGroups([{id:"m7",type:"Movie",name:"STRM 电影",display_name:"STRM 电影",movie_key:"item:m7",versions:[{item_id:"m7",media_source_id:"strm1",name:"STRM",container:"strm",quality:""}]}])',ctx);
+    assert.strictEqual(strmOnly.length,0,'只有 STRM 源的电影不能展示为可播放');
+    const mixed=vm.runInContext('embySearchGroups([{id:"m7",type:"Movie",name:"混合电影",display_name:"混合电影",movie_key:"item:m7",versions:[{item_id:"m7",media_source_id:"strm1",name:"STRM",container:"strm",quality:""},{item_id:"m7",media_source_id:"real1080",name:"1080p",container:"mp4",quality:"1080p",size:5*1024*1024*1024,bitrate:8000000,codec:"h264"}]}])',ctx);
+    assert.strictEqual(mixed[0].versions.length,1,'混合电影只保留可播放版本');
+    const mixedHtml=vm.runInContext('embySearchMovieGroupHtml(embySearchGroups([{id:"m7",type:"Movie",name:"混合电影",display_name:"混合电影",movie_key:"item:m7",versions:[{item_id:"m7",media_source_id:"strm1",name:"STRM",container:"strm",quality:""},{item_id:"m7",media_source_id:"real1080",name:"1080p",container:"mp4",quality:"1080p",size:5*1024*1024*1024,bitrate:8000000,codec:"h264"}]}])[0])',ctx);
+    assert(mixedHtml.includes('1080p')&&!mixedHtml.includes('STRM'),'STRM 版本不能出现在播放列表');
+    const movieHtml=vm.runInContext('embySearchMovieGroupHtml(embySearchGroups([{id:"m1",type:"Movie",name:"沙丘2",display_name:"沙丘2",movie_key:"tmdb:42",versions:[{item_id:"m1",media_source_id:"ms1",quality:"4K HDR",size:10*1024*1024*1024,bitrate:50000000,codec:"hevc",container:"mkv"}]},{id:"m2",type:"Movie",name:"沙丘2",display_name:"沙丘2",movie_key:"tmdb:42",versions:[{item_id:"m2",media_source_id:"ms2",quality:"1080p",size:5*1024*1024*1024,bitrate:8000000,codec:"h264",container:"mp4"}]}])[0])',ctx);
+    assert(movieHtml.includes('4K HDR')&&movieHtml.includes('10 GB')&&movieHtml.includes('50 Mbps'),'电影版本要显示画质、体积和码率');
+    assert(movieHtml.includes('data-search-source="ms1"')&&movieHtml.includes('data-search-source="ms2"'));
+    const noIds=vm.runInContext(`embySearchGroups([
+      {id:'e3',type:'Episode',series:'同名剧'},
+      {id:'m3',type:'Movie',name:'同名电影',display_name:'同名电影'},
+      {id:'m4',type:'Movie',name:'同名电影',display_name:'同名电影'}
+    ])`,ctx);
+    assert.strictEqual(noIds.length,3,'没有 SeriesId / ProviderIds 时不能按名字猜聚合');
+  });
   await test('观看保号最近执行与账号详情左对齐',async()=>{
     const code=slice('function renderEmbyAccounts(){','box.onclick=e=>');
     assert(code.indexOf('最近执行')<code.indexOf('auto-actions'));
     assert(code.includes('margin-top:2px'));
     assert(code.lastIndexOf('auto-actions')>code.indexOf('最近执行'));
+  });
+  await test('通知测试按钮、活动中心已读、观看保号与保活中心搜索折叠',async()=>{
+    const notify=html.slice(html.indexOf('id="notificationCard"'),html.indexOf('id="timezoneCard"'));
+    assert(notify.includes('id="barkTestState"')&&notify.includes("testNotifyChannel('bark'"),'Bark 要有独立测试按钮');
+    assert(notify.includes('id="tgTestState"')&&notify.includes("testNotifyChannel('tg'"),'TG 要有独立测试按钮');
+    assert(js.includes('async function testNotifyChannel('),'缺少通知测试函数');
+    assert(js.includes("api('/api/notify/test'")&&js.includes("channel"),'测试按钮要接已保存配置接口');
+    assert(notify.includes('id="notifyProxyNode"')&&notify.includes('saveNotifyProxy(this.value)'),'通知要有独立出口选择');
+    assert(js.includes('function renderNotifyProxy(')&&js.includes("api('/api/proxy/notify'"),'通知出口要接独立接口');
+    assert(html.includes('「当前出口」覆盖范围：')&&html.includes('通知推送（Bark / TG，默认跟随'),'总出口要写清覆盖通知');
+    await ex("renderNotifyProxy({nodes:[{id:'us1',name:'美国节点',host:'1.2.3.4',port:1080}],pro_nodes:[],notify_node:'follow',active_label:'日本节点'})");
+    assert.strictEqual(ex("$('#notifyProxyBadge').textContent"),'跟随当前出口');
+    assert(ex("$('#notifyProxyHint').textContent").includes('国内 NAS'));
+    const notifyRequests=[];app.api=async(p,o)=>{notifyRequests.push([p,JSON.parse(o.body)]);return {notify_node:'us1',notify_label:'指定节点 · 美国节点'}};
+    await ex("saveNotifyProxy('us1')");
+    assert.deepStrictEqual(notifyRequests,[['/api/proxy/notify',{node:'us1'}]]);
+    const act=cardOf('actCenterCard');
+    assert(act.indexOf('id="actReadBtn"')>act.indexOf('class="fold-b"'),'全部已读要放在活动中心卡内，不再占标题栏');
+    assert(act.slice(0,act.indexOf('class="fold-b"')).indexOf('id="actReadBtn"')<0,'标题栏不能出现全部已读按钮');
+    assert(act.includes('markActivityRead(event)')&&js.includes('async function markActivityRead(event)'),'卡内按钮要接批量已读并防止误折叠');
+    assert(js.includes("api('/api/anomalies/ack_all'"),'全部已读要同步任务健康红点');
+    assert(js.includes('function initActReadDrag(')&&js.includes('ACT_READ_DRAG_LIMIT')&&js.includes('actPullTail'),'未读角标支持按住拖远已读');
+    assert(html.includes('#actUnread{position:relative;touch-action:none'),'未读角标要允许触摸拖拽而不滚页');
+    assert(html.includes('id="embyKaSearch"')&&html.includes('onEmbyKaSearch(this.value)'),'观看保号账号卡要有搜索');
+    assert(js.includes('embyKaExpanded')&&js.includes('data-emby-toggle'),'观看保号卡片要默认折叠并可展开');
+    assert(js.includes("a.enabled&&a.next_run_at?'下次观看 "),'账号卡折叠头要保留状态与下次观看');
+    assert(html.includes('id="kaSearch"')&&js.includes('function renderKaLists()'),'保活中心要有搜索并复用本地数据过滤');
+    assert(js.includes('data-ka-sched-toggle')&&js.includes('data-ka-queue-toggle'),'保活中心排期和队列都要可折叠');
+    assert(html.includes('id="kaTabs"')&&html.includes('data-ka-tab="history"')&&html.includes('data-ka-tab="settings"'),'保活中心要用胶囊分页切换排期/队列/历史/设置');
+    assert(html.includes('>历史</button>')&&!html.includes('>最近记录</button>'),'分页文案统一为二字');
+    assert(html.includes('data-ka-pane="schedule"')&&html.includes('data-ka-pane="settings" hidden')&&html.includes('data-ka-pane="history" hidden'),'非当前分页要默认隐藏');
+    assert(js.includes('function setKaTab(')&&js.includes("pane.hidden=pane.dataset.kaPane!==tab"),'分页按钮要切换内容页');
+    assert(html.includes('.logo-copy small{display:block!important;margin-top:4px;color:var(--dim);font-size:9px;font-weight:550;letter-spacing:.055em;white-space:nowrap;padding-left:5px}'),'副标题要和 wordmark 的 T 左缘对齐');
+    assert(html.includes('@media(max-width:340px){.logo-copy small{font-size:8px;letter-spacing:0;padding-left:3.6px}'),'窄屏按缩放后的字标调整副标题缩进');
+  });
+  await test('长页面分页与签到批量操作位置',async()=>{
+    const globalPos=html.indexOf('id="signinGlobalCard"'),batchPos=html.indexOf('id="batchOpsCard"'),listPos=html.indexOf('id="aListSign"');
+    assert(globalPos>0&&batchPos>globalPos&&listPos>batchPos,'批量操作要放在统一时间卡下方、任务列表上方');
+    assert((html.match(/id="signinGlobalSave"/g)||[]).length===1,'统一时间保存按钮只能有一个');
+    const globalLine=html.slice(html.indexOf('class="signin-global-line"'),html.indexOf('id="signinGlobalFields"'));
+    assert(globalLine.includes('id="signinGlobalSummary"')&&globalLine.includes('id="signinGlobalSave"'),'保存按钮要和摘要同一行');
+    assert(html.includes('#batchOpsCard{margin:10px 0 0}'),'批量操作卡要有独立上间距');
+    assert(html.includes('id="aiLearnTabs"')&&['learn','memory','people','knowledge','owner'].every(k=>html.includes('data-ai-pane="'+k+'"')),'AI学习拓展要拆成五个分页');
+    assert((html.match(/class="fold sub-fold ai-tab-pane/g)||[]).length===5,'五个学习子卡都要带分页面板类');
+    assert(js.includes('function setLearnPane(')&&js.includes("el.classList.toggle('ai-on',on)"),'学习分页要切换面板和按钮选中态');
+    assert(html.includes('id="dashNextMore"')&&js.includes('dashNextExpanded?upcoming:upcoming.slice(0,5)'),'总览接下来默认只显示五条');
+    assert(html.includes("'/api/logs?n=30")&&html.includes('n=30&kind='),'日志首屏改为三十条');
+    assert(html.includes('id="kaSchedMore"')&&js.includes('kaSchedLimit=20')&&js.includes('function loadMoreKaSchedule()'),'保活排期首屏二十条并可加载更多');
+    ex('kaSchedLimit=20;loadMoreKaSchedule()');assert.strictEqual(ex('kaSchedLimit'),40);
+    assert(html.includes('#tab-autos.m-auto-sub #mAutoSub .mauto-detail-head{margin-top:18px}'),'自动化分类返回行要增加上留白');
   });
   await test('任务表单两列字段用栅格等宽且 URL 输入框走统一控件样式',async()=>{
     const html=fs.readFileSync('web/index.html','utf8');
@@ -2008,8 +2342,18 @@ async function test(name,fn){
     ex("resetAIAssistant();autos=[{...generated,id:91,name:'AI排障任务',enabled:1}]");
     app.api=async(p,o)=>{assert.strictEqual(p,'/api/ai/diagnose');assert.strictEqual(JSON.parse(o.body).id,91);return {ok:true,analysis:'<img src=x>',suggestions:[{field:'button_delay',value:4,reason:'等待回复'},{field:'enabled',value:1,reason:'越权字段'}],elapsed_ms:30}};
     await ex('diagnoseAuto(91)');assert.strictEqual(ex('aiDiagnoses.get(91).suggestions.length'),1);
-    assert(q('#aiDiagResult91').textContent.includes('<img'));assert.strictEqual(q('#aiDiagActions91').children.length,1);
+    assert(q('#aiDiagResult91').textContent.includes('<img'));assert.strictEqual(q('#aiDiagActions91').children.length,2);
     assert.strictEqual(q('#aiDiagActions91').children[0].children[1].textContent,'应用此建议');
+  });
+  await test('每种任务都有 AI 排障入口且建议按类型收窄',async()=>{
+    for(const type of ['signin','signin_poem','signin_guard','scheduled_register','grabcodes','redpacket','custom','keepalive','link_register','button_register','code_register','cc_register']){
+      const block=ex(`assistantBlock({id:901,type:'${type}'})`);assert(block.includes('AI 排障'),type);
+    }
+    assert(ex("aiSuggestionValid({field:'link_limit',value:3,reason:''},'link_register')"));
+    assert(!ex("aiSuggestionValid({field:'link_limit',value:9,reason:''},'link_register')"));
+    assert(!ex("aiSuggestionValid({field:'link_limit',value:3,reason:''},'signin')"));
+    assert(html.includes('data-cf-action="aidiag"'),'CF 签到卡应该有 AI 排障');
+    assert(html.includes('data-emby-action="aidiag"'),'观看保活卡应该有 AI 排障');
   });
   await test('AI建议先核对最新配置，仅修改允许字段且取消不提交',async()=>{
     let puts=[],gets=0;app.api=async(p,o)=>{if(o?.method==='PUT'){puts.push(JSON.parse(o.body));return {ok:true}}gets++;return {autos:copy(ex('autos'))}};
@@ -2226,7 +2570,7 @@ async function test(name,fn){
     ex("renderFlockSkill({flock_learning_unlimited:'0'})");assert(!q('#waterAiSkillUnlimited').checked);assert(suffixes.every(s=>!q('#waterAiSkill'+s).disabled));
   });
   await test('鲸鱼和深度学习北京时间窗口严格校验，深度模式不禁用普通预算',async()=>{
-    const card=cardOf('flockLearningCard');for(const id of ['waterAiSkillUnlimitedStart','waterAiSkillUnlimitedEnd','waterAiSkillDeepEnabled','waterAiSkillDeepStart','waterAiSkillDeepEnd'])assert(card.includes('id="'+id+'"'));assert.strictEqual((card.match(/type="datetime-local"/g)||[]).length,4);assert((card.match(/北京时间/g)||[]).length>=8);for(const text of ['近期最多 200 条主人与群友消息','Token 消耗较高','到期自动关闭','上下文过长时会自动拆分','主人风格写入 skill.md','群内知识、话题与氛围写入 study.md'])assert(card.includes(text));
+    const card=cardOf('flockLearningCard');for(const id of ['waterAiSkillUnlimitedStart','waterAiSkillUnlimitedEnd','waterAiSkillDeepEnabled','waterAiSkillDeepStart','waterAiSkillDeepEnd'])assert(card.includes('id="'+id+'"'));assert.strictEqual((card.match(/<dt-picker /g)||[]).length,4);assert((card.match(/北京时间/g)||[]).length>=8);for(const text of ['近期最多 200 条主人与群友消息','Token 消耗较高','到期自动关闭','上下文过长时会自动拆分','主人风格写入 skill.md','群内知识、话题与氛围写入 study.md'])assert(card.includes(text));
     ex("resetFlockSkillForm();watchedGroups=[{chat_id:'-1001',name:'群'}];aiProviders=[{id:'0123456789abcdef',enabled:true}];waterAISkillGroupSel=new Set(['-1001'])");const suffixes=['BatchSize','MessageChars','SkillChars','MaxTokens'];q('#waterAiSkillDeepEnabled').checked=true;q('#waterAiSkillDeepStart').value='2026-12-01T10:00';q('#waterAiSkillDeepEnd').value='2026-12-01T11:00';assert(suffixes.every(s=>!q('#waterAiSkill'+s).disabled));let sent=0;app.api=async()=>{sent++;return {ok:true}};app.loadFlockSkill=async()=>{};
     for(const [prefix,start,end] of [['Unlimited','2026-12-01T10:00:30','2026-12-01T11:00'],['Unlimited','2026-02-30T10:00','2026-12-01T11:00'],['Deep','2026-12-01T11:00','2026-12-01T11:00'],['Deep','2026-12-01T12:00','2026-12-01T11:00']]){ex('resetFlockSkillForm()');ex("waterAISkillGroupSel=new Set(['-1001'])");q(prefix==='Unlimited'?'#waterAiSkillUnlimited':'#waterAiSkillDeepEnabled').checked=true;q('#waterAiSkill'+prefix+'Start').value=start;q('#waterAiSkill'+prefix+'End').value=end;await ex('saveFlockSkill()');assert.strictEqual(sent,0);assert(q('#toast').textContent.includes('开始早于结束')||q('#toast').textContent.includes('精确到分钟'))}
   });
@@ -2381,7 +2725,7 @@ async function test(name,fn){
     assert(js.includes("'/api/logs/export?kind='+encodeURIComponent(logKind)"));assert(js.includes("logQ?('&q='+encodeURIComponent(logQ))"));assert(js.includes("link.download='tg-persona-logs.csv'"));
     const req=[];app.api=async(p,o)=>{req.push([p,o]);return {hits:[{id:42,ts:1,action:'signin',ok:1,detail:{}}],has_more:true}};
     ex("logOpenIds.clear();document.querySelector('#logList').innerHTML='';logBefore=99;logHasMore=true");
-    await ex('loadMoreLogs()');assert(req[0][0].includes('before=99')&&req[0][0].includes('n=80'));assert.strictEqual(ex('logBefore'),42);assert(ex('logHasMore'));
+    await ex('loadMoreLogs()');assert(req[0][0].includes('before=99')&&req[0][0].includes('n=30'));assert.strictEqual(ex('logBefore'),42);assert(ex('logHasMore'));
     ex('logBefore=0;logHasMore=false;loadMoreLogs()');assert.strictEqual(req.length,1);
   });
   await test('AI用量按日功能线路展示且失败不破坏页面',async()=>{
@@ -2410,6 +2754,14 @@ async function test(name,fn){
     context.logFixture={action:'emby',ok:1,ts:1,grp_name:'略略略',detail:{account:'略略略',item:'小黄人与大怪兽',message:'观看完成',play_sec:390,bytes:419430400,steps:[{name:'开始观看',ok:true}]}};
     const markup=run('logRow(logFixture)');assert(markup.includes('略略略')&&markup.includes('小黄人与大怪兽'));assert(markup.includes('观看时长')&&markup.includes('6 分 30 秒'));assert(markup.includes('400.0 MB'));assert(markup.includes('步骤 1')&&markup.includes('开始观看'));
   });
+  await test('群诗词签到日志显示盲盒领取结果',async()=>{
+    context.logFixture={action:'signin',ok:1,ts:1,chat_id:'@poem',detail:{task:'诗词签到',mode:'poem_group',first:'上句',second:'下句',final:'就位',box:'success',box_button:'盲盒',box_reply:'恭喜获得',poem_box_wait:12,sent_messages:[1,2,3],deleted_messages:[1]}};
+    const markup=run('logRow(logFixture)');
+    assert(markup.includes('盲盒')&&markup.includes('已领取'),'日志要显示盲盒已领取');
+    assert(markup.includes('恭喜获得')&&markup.includes('12 秒'),'日志要带盲盒回复和等待时长');
+    context.logFixture.detail={...context.logFixture.detail,box:'not_found',box_reply:''};
+    assert(run('logRow(logFixture)').includes('没等到我们发出的盲盒消息'),'没等到盲盒也要写明');
+  });
   await test('日志轮询重绘保留当前展开详情',async()=>{
     assert(js.includes('let logOpenIds=new Set()'));
     assert(js.includes("open=logOpenIds.has(logId)?' open':''"));
@@ -2417,19 +2769,69 @@ async function test(name,fn){
     assert(js.includes('data-log-id='));
     assert(!js.includes('class="logitem" onclick="this.classList.toggle'));
   });
-  await test('日志清理操作在列表上方吸顶且手机触控尺寸足够',async()=>{
+  await test('日志页按模板收口：头部操作菜单、横滑分类与日期分组',async()=>{
     const start=html.indexOf('<section id="tab-logs">'),end=html.indexOf('</section>',start),part=html.slice(start,end);
-    const toolbar=part.indexOf('class="log-toolbar"'),list=part.indexOf('id="logList"');assert(toolbar>0&&toolbar<list);
-    assert.strictEqual((part.match(/onclick="clearLogs\(/g)||[]).length,2);assert(part.includes('class="danger" onclick="clearLogs(0)"'));
-    assert(html.includes('.log-toolbar{position:sticky'));assert(html.includes('.log-toolbar input,.log-toolbar button{min-height:44px}'));assert(html.includes('overflow-x:hidden;overflow-x:clip'));
+    const actions=part.indexOf('class="logs-actions"'),list=part.indexOf('id="logList"');assert(actions>0&&actions<list);
+    assert.strictEqual((part.match(/clearLogs\(/g)||[]).length,2);assert(part.includes('class="danger"')&&part.includes('clearLogs(0)'));
+    assert(part.includes('onclick="exportLogs()"')&&part.includes('class="log-act"'));
+    assert(part.includes('class="log-entries"')&&part.includes('id="personaCenter"')&&part.includes('id="actCenterCard"'));
+    assert(html.includes('#tab-logs #logSeg.log-kinds{display:flex;flex-wrap:nowrap;overflow-x:auto'));
+    assert(js.includes('function logDayInfo')&&js.includes('class="log-date"')&&js.includes('function logTags'));
+    assert(html.includes('#tab-logs #logList .logitem.ok::before')&&html.includes('#tab-logs #logList .logitem.no::before'));
   });
-  await test('系统更新位于设置最顶部且默认收起',async()=>{
+  await test('系统更新卡保留在桌面设置且移动入口可进入',async()=>{
     const start=html.indexOf('<section id="tab-settings">'),end=html.indexOf('</section>',start);
-    const part=html.slice(start,end),update=part.indexOf('系统更新');
-    assert(update>0&&update<12000,'系统更新应排在设置页最前几块');
-    const before=part.slice(Math.max(0,update-300),update);
+    const part=html.slice(start,end),update=part.indexOf('id="systemUpdateCard"');
+    assert(update>0,'设置页应有系统更新卡');
+    const before=part.slice(Math.max(0,update-80),update);
     assert(before.includes('class="fold sub-fold"'));
-    assert(!before.includes('class="fold sub-fold open"')&&!before.includes('class="card fold open"'));
+    const tag=part.slice(update,part.indexOf('>',update)+1);
+    assert(!tag.includes(' open'),'系统更新默认收起');
+    assert(part.includes('data-mset-target="systemUpdateCard"'),'移动入口应包含系统更新');
+  });
+  await test('移动端设置按外观账号AI网络系统四组呈现',async()=>{
+    const start=html.indexOf('id="mSettingsHub"'),end=html.indexOf('id="mSettingsDetail"',start);
+    const hub=html.slice(start,end);
+    for(const label of ['外观','账号AI与工具','网络与环境','系统'])assert(hub.includes('>'+label+'<'),'缺少分组 '+label);
+    for(const title of ['主题与组件','共享图标库','账号与行为','API 与用量','AI学习拓展','出口 IP 设置','CF 验证环境','系统与更新','导出与迁移','通知与时区','面板与安全','使用与引导'])assert(hub.includes('>'+title+'</b>'),'缺少入口 '+title);
+    assert(!hub.includes('学习记忆')&&!hub.includes('AI学习与记忆'),'必须保留 AI学习拓展 原名');
+    const serverPos=hub.indexOf('data-mset-target="serverConsoleCard"');
+    assert(serverPos>hub.indexOf('data-mset-target="opsAiCard"')&&serverPos<hub.indexOf('data-mset-target="learnHubCard"'),'服务器管理应紧挨不懂就问我');
+    assert(serverPos<hub.indexOf('>系统<'),'服务器管理应从系统组移到账号AI与工具组');
+  });
+  await test('CF 验证环境就绪使用状态标签',async()=>{
+    assert(html.includes('.mset-val.ok{')&&html.includes('.mset-val.ok::before'));
+    const fn=slice('function updateSettingsHub','async function loadSettingsHub');
+    assert(fn.includes("cfLabel==='就绪'")&&fn.includes("classList.toggle('ok'"));
+  });
+  await test('移动端入口只在小屏接管原有设置卡',async()=>{
+    assert(html.includes('#mSettingsHub,#mSettingsDetail{display:none}'));
+    assert(html.includes('#tab-settings>h2,#tab-settings>.sub,#tab-settings>.card{display:none}'));
+    assert(html.includes('#mSettingsHub{display:block}'));
+    assert(html.includes('#tab-settings.m-set-detail #mSettingsDetail{display:block}'));
+  });
+  await test('设置出口状态只显示直连规则代理',async()=>{
+    run(slice('function settingsExitLabel','function settingsUpdateLabel'));
+    assert.strictEqual(run("settingsExitLabel({active:'',per_account:false,accounts:[]})"),'直连');
+    assert.strictEqual(run("settingsExitLabel({active:'pro:x',per_account:false,accounts:[]})"),'代理');
+    assert.strictEqual(run("settingsExitLabel({active:'',per_account:true,accounts:[{id:'default',node_id:'pro:jp'}]})"),'规则');
+    assert.strictEqual(run("settingsExitLabel({active:'pro:x',per_account:true,accounts:[{id:'default',node_id:''}]})"),'代理','分别配置未落节点时按全局出口显示代理');
+    assert(!html.includes(`msetProxyVal">'+esc(`),'出口状态不能显示节点名');
+  });
+  await test('设置主题入口显示主题与组件组合',async()=>{
+    const fn=slice('function updateSettingsHub','async function loadSettingsHub');
+    assert(fn.includes("theme+'·'+comp"));
+    assert(fn.includes('THEME_COLORS[currentThemeColor()]')&&fn.includes('UI_COMPONENTS[currentComponentName()]'));
+    assert(html.includes('id="msetThemeVal"'));
+  });
+  await test('移动详情移动真实节点并按占位原位恢复',async()=>{
+    const fn=slice('function openSettingsDetail','function closeSettingsDetail');
+    assert(fn.includes('document.createComment')&&fn.includes('insertBefore')&&fn.includes('mset-detail-target'));
+    const back=slice('function closeSettingsDetail','let reorderState=null');
+    assert(back.includes('item.ph.parentNode.insertBefore(item.el,item.ph)'));
+    assert(back.includes('replaceChildren()'));
+    assert(html.includes("if(t!=='settings')closeSettingsDetail()"));
+    assert(html.includes("window.matchMedia('(max-width:759px)')"));
   });
   await test('品牌显示当前版本并在每次面板启动静默检测更新',async()=>{
     assert(html.includes('id="brandVersion"'));
@@ -2487,7 +2889,7 @@ async function test(name,fn){
     app.loadLogs=realLogLoader;ex("selectedAccount='trace-a';accountEpoch++;logKind='ai_flock';logQ='';resetLogOpenState();logOpenIds.add('90')");app.traceHit={id:90,ts:1,action:'ai_flock',ok:1,chat_id:'-1',detail:{has_trace:true}};
     let done,traceCalls=0;app.api=async path=>{if(path.includes('/traces/')){traceCalls++;return new Promise(r=>done=r)}return {hits:[app.traceHit],counts:{}}};
     const pending=ex('loadFlockTrace(90)');await ex('loadFlockTrace(90)');assert.strictEqual(traceCalls,1,'重复点击不应重复请求引用');await ex('loadLogs()');assert(q('#logList').innerHTML.includes('正在加载引用'),'引用加载中标记未出现');
-    done({references:{study:'<img src=x onerror=bad()>私有记忆'}});await pending;await ex('loadLogs()');const first=q('#logList').innerHTML;assert(first.includes('logitem open'));assert(first.includes('收起引用明细'));assert(first.includes('&lt;img'));assert(!first.includes('<img src=x'));assert(first.includes('私有记忆'));
+    done({references:{study:'<img src=x onerror=bad()>私有记忆'}});await pending;await ex('loadLogs()');const first=q('#logList').innerHTML;assert(/logitem[^\"]* open/.test(first),'展开日志应保留 open 状态');assert(first.includes('收起引用明细'));assert(first.includes('&lt;img'));assert(!first.includes('<img src=x'));assert(first.includes('私有记忆'));
     await ex('loadLogs()');assert.strictEqual(q('#logList').innerHTML,first);assert.strictEqual(traceCalls,1);
     await ex('loadFlockTrace(90)');await ex('loadLogs()');assert(!q('#logList').innerHTML.includes('<pre class="trace-body">'));await ex('loadFlockTrace(90)');await ex('loadLogs()');assert(q('#logList').innerHTML.includes('私有记忆'));assert.strictEqual(traceCalls,1);
   });
@@ -2684,6 +3086,26 @@ async function test(name,fn){
     ex("setVisualSteps('[{\"t\":\"wait\",\"ms\":1}]')");ex("fillStep('captcha')");
     const step=JSON.parse(q('#cSteps').value)[1];assert.strictEqual(step.source,'image');
   });
+  await test('小程序步骤拆成独立卡片并能和普通步骤组合',async()=>{
+    ex("setVisualSteps('[]')");ex("fillStep('miniapp_open')");ex("fillStep('wait_cf')");ex("fillStep('browser_click')");ex("fillStep('browser_wait_result')");
+    const steps=JSON.parse(q('#cSteps').value);
+    assert.deepStrictEqual(steps.map(step=>step.t),['miniapp_open','wait_cf','browser_click','browser_wait_result']);
+    assert.strictEqual(steps[0].bot,'@holivator_bot');
+    assert.strictEqual(steps[2].text,'签到');
+    assert.strictEqual(ex("stepIssue([{...STEP_HINTS.miniapp_open},{...STEP_HINTS.wait_cf},{...STEP_HINTS.browser_click},{...STEP_HINTS.browser_wait_result}],true)"),'');
+    assert(ex("stepIssue([{...STEP_HINTS.miniapp_open,bot:'bad name'}],true)").includes('机器人用户名'));
+    assert(ex("stepIssue([{...STEP_HINTS.miniapp_open,timeout_ms:0}],true)").includes('小程序总超时'));
+    assert(ex("stepIssue([{...STEP_HINTS.miniapp_open},{...STEP_HINTS.browser_click,text:''}],true)").includes('按钮文字'));
+    assert(ex("stepIssue([{...STEP_HINTS.wait_cf}],true)").includes('打开小程序'));
+    assert(ex("stepIssue([{...STEP_HINTS.miniapp_open},{t:'wait',ms:1},{...STEP_HINTS.wait_cf}],true)").includes('打开小程序'));
+  });
+  await test('旧版 miniapp 合并步骤自动拆成独立卡片',async()=>{
+    ex("setVisualSteps(JSON.stringify([{t:'miniapp',bot:'target',btn_kw:'打开 Mini App',success_kw:'已签到',flow:'wait_cf|click:签到|wait_result'}]))");
+    const steps=JSON.parse(q('#cSteps').value);
+    assert.deepStrictEqual(steps.map(step=>step.t),['miniapp_open','wait_cf','browser_click','browser_wait_result']);
+    assert.strictEqual(steps[2].text,'签到');
+    assert.strictEqual(ex('stepIssue(visualSteps)'),'');
+  });
   await test('表情顺序验证只在签到表单出现且不带验证来源',async()=>{
     prepareSignin();element('#sRecognitionMode').value='emoji';run('syncSigninRecognitionFields()');
     assert.strictEqual(element('#sCaptchaSourceWrap').classList.contains('hidden'),true);
@@ -2789,6 +3211,42 @@ async function test(name,fn){
     assert(js.includes("未检测到官方 Chrome，点「装 Chrome」"),'没装 Chrome 时要直接提示去装');
     assert(js.includes("chromium:'Chrome 安装'"),'安装进度阶段名要用 Chrome 安装');
   });
+  await test('CF验证环境顶部可选择只给签到用的出口节点',async()=>{
+    const card=cardOf('cfEnvCard');
+    assert(card.indexOf('id="cfProxyNode"')>0,'CF验证环境里要有出口选择');
+    assert(card.indexOf('id="cfProxyNode"')<card.indexOf('id="cfEnvList"'),'选择器要在环境列表上方');
+    assert(card.includes('只作用于 CF 签到启动的 Chrome'),'要说明只影响 CF 签到浏览器');
+    assert(card.includes('不会改动全局出口'),'要说明签到结束不改全局');
+    assert(js.includes('async function loadCfProxy('),'缺少 loadCfProxy 实现');
+    assert(js.includes("api('/api/cf/proxy'"),'要接 CF 专用出口接口');
+    assert(js.includes('async function saveCfProxy('),'缺少 saveCfProxy 实现');
+    assert(js.includes("id==='account'?'CF 签到改回跟随当前出口'"),'切换后要提示当前选择');
+    assert(js.includes('loadCfProxy();'),'打开环境卡片时要加载出口选择');
+  });
+  await test('观看保号可独立选择出口且默认折叠',async()=>{
+    const start=html.indexOf('id="proxyCard"');
+    const card=html.slice(start,html.indexOf('id="cfEnvCard"',start));
+    assert(card.includes('id="embyProxyFold"'),'出口设置里要有观看保号独立出口区域');
+    assert(card.indexOf('id="embyProxyFold"')>card.indexOf('id="pxyAddBox"'),'观看保号出口不再放在界面顶部，要放到节点列表之后');
+    assert(card.indexOf('id="embyProxyFold"')<card.indexOf('<div class="pxy-pro">'),'观看保号出口要挨着 Pro 节点栏目上方');
+    const sub=html.slice(html.indexOf('id="embyProxyFold"'),html.indexOf('<div class="pxy-pro">',start));
+    assert(card.includes('<div class="fold sub-fold" id="embyProxyFold">'),'观看保号出口默认要折叠');
+    assert(sub.includes('id="embyProxyNode"'),'展开后要有出口选择');
+    assert(sub.includes('saveEmbyProxy(this.value)'),'选择后要直接保存');
+    assert(sub.includes('只影响自动观看保号发出的 Emby 请求'),'要说明只影响观看保号');
+    assert(js.includes('function renderEmbyProxy('),'缺少观看出口渲染');
+    assert(js.includes("api('/api/proxy/emby'"),'要接观看保号专用出口接口');
+    assert(js.includes('renderEmbyProxy(d);'),'加载出口时要同步观看保号选择');
+    element('#embyProxyNode');element('#embyProxyBadge');element('#embyProxyHint');
+    await ex("renderEmbyProxy({nodes:[{id:'us1',name:'美国节点',host:'1.2.3.4',port:1080}],pro_nodes:[],emby_node:'us1',active_label:'日本节点'})");
+    assert.strictEqual(ex("$('#embyProxyBadge').textContent"),'美国节点');
+    assert(ex("$('#embyProxyHint').textContent").includes('固定走这个节点'),'选中节点后要说明只影响观看保号');
+    await ex("renderEmbyProxy({nodes:[],pro_nodes:[],emby_node:'follow',active_label:'日本节点'})");
+    assert.strictEqual(ex("$('#embyProxyBadge').textContent"),'跟随当前出口');
+    const requests=[];app.api=async(p,o)=>{requests.push([p,JSON.parse(o.body)]);return {emby_node:'us1',emby_label:'指定节点 · 美国节点'}};
+    await ex("saveEmbyProxy('us1')");
+    assert.deepStrictEqual(requests,[['/api/proxy/emby',{node:'us1'}]]);
+  });
   await test('CF 签到折叠计数在首屏就加载',async()=>{
     const boot=html.slice(html.indexOf("renderAccounts();loadAccounts();"));
     assert(boot.slice(0,300).includes("loadCf()"),"首屏启动链要加载 CF 签到目标，折叠计数不能一直是 0");
@@ -2883,6 +3341,457 @@ async function test(name,fn){
     assert(html.includes('立即自检'),'账号卡要有立即自检按钮');
     assert(js.includes('function tgProbeNow('),'要有手动自检实现');
     assert(!js.includes('get_me=None'),'前端不能再出现 get_me=None 这种话');
+  });
+  await test('日志加载更早只追加且CF运行日志不强制回底',async()=>{
+    assert(js.includes("insertAdjacentHTML('beforeend'"),'加载更早要追加，不能重写整个日志列表');
+    assert(js.includes('const reading=logLoadedMore||logMoreBusy||logOpenIds.size>0||window.scrollY>120'),'读日志时轮询要暂停重绘');
+    assert(js.includes('const atBottom=log.scrollHeight-log.scrollTop-log.clientHeight<24'),'CF 运行日志要先判断是否在底部');
+    assert(js.includes('if(first||atBottom)log.scrollTop=log.scrollHeight'),'只有原本在底部才跟随新步骤');
+  });
+  await test('不懂就问我设置写清三种工作方式的内存与磁盘占用',async()=>{
+    assert(html.includes('<b>不懂就问我</b>')&&html.includes('data-mset-title="不懂就问我"'),'设置入口使用「不懂就问我」并与其他入口等长');
+    assert(html.includes('复用面板进程，额外内存约 0'),'问答要说明不额外占内存');
+    assert(html.includes('额外内存 &lt;10MB')&&html.includes('2–5MB'),'巡检要写内存与依赖磁盘');
+    assert(html.includes('实测常驻约 500MB')&&html.includes('2GB 磁盘'),'代维要写 opencode 实测占用和建议预留');
+    assert(html.includes('最长 8 份')||html.includes('最多 8 份'),'会话快照要说明上限');
+    assert(html.includes('data-ops-mode="plus" onclick="opsSetMode(\'plus\')">巡检')&&html.includes('data-ops-mode="pro" onclick="opsSetMode(\'pro\')">代维'),'用户可见模式名不能叫 Plus/Pro');
+    assert(!html.includes('>Plus<')&&!html.includes('>Pro<'),'按钮上不能出现套餐式英文名');
+    assert(html.includes('<dialog class="ops-modal"')&&html.includes('aria-label="关闭不懂就问我"'),'问问AI要用真正的顶层 dialog 并有关闭按钮');
+    assert(html.includes('<details class="ops-pro" id="opsProBox">')&&!html.includes('id="opsProBox" open'),'opencode 设置要默认折叠');
+    assert(html.includes('showModal()')&&html.includes('ops-lock')&&html.includes('overscroll-behavior:contain'),'弹窗要锁背景并隔离滚动');
+    assert(html.includes('巡检依赖未安装')&&html.includes('代维未连接 opencode'),'未装依赖/未连接时点击要给出提示');
+    assert(html.includes("'/api/ai/ops/chat/jobs'")&&html.includes('opsPollJob'),'问问AI要走后台任务并轮询');
+    assert(html.includes('后台执行中 · 离开浏览器也会继续'),'后台执行要有明确状态');
+    assert(html.includes('d.chat.job')&&html.includes("job.status==='error'"),'重开面板要能恢复运行中或失败的任务');
+    assert(html.includes('placeholder="发送消息，寻求AI帮助"'),'输入框使用新的简短占位文案');
+    assert(html.includes('把问题直接丢给我'),'空窗口预设文案保持不动');
+    assert(html.includes('id="opsImageInput"')&&html.includes('id="opsAttachments"'),'问问AI要有图片选择与待发送预览');
+    assert(html.includes('图片仅保留 24 小时'),'图片保留期限要可见');
+    assert(html.includes("'/api/ai/ops/images'")&&html.includes('/api/ai/ops/images/'),'图片要上传并在消息里读回');
+    assert(html.includes('images:images'),'发送图片要带上图片 id');
+    assert(html.includes('id="opsImageViewer"')&&html.includes('opsOpenImage(img.src)')&&!html.includes("window.open(img.src,'_blank'"),'聊天图片要用页内查看器，不能新开标签导致返回时页面上移');
+    assert(html.includes('focus({preventScroll:true})')&&html.includes('st.position=\'fixed\''),'打开弹窗要锁住页面滚动并在关闭后恢复位置');
+  });
+  await test('不懂就问我模式切换关闭配置并保留消息区',async()=>{
+    assert(html.includes('<div class="ops-msgs" id="opsMessages"></div>'),'聊天消息区不能被配置面板覆盖掉');
+    assert(html.includes('if(!quiet)opsToggleTools(false);'),'切换问答/巡检/代维时要自动收起配置面板');
+    assert(html.includes('.ops-access label{display:inline-flex;align-items:center;gap:7px;min-height:38px;margin:0!important'),'只读与询问改动要同高并在同一水平线');
+    assert(html.includes('.ops-access input[type="radio"]{appearance:none'),'只读与询问改动的单选圆点要固定尺寸');
+  });
+  await test('网页滚动不再平滑跳位并保留列表阅读位置',async()=>{
+    assert(html.includes('scroll-behavior:auto'),'全局平滑滚动会让截图和程序滚动停在上一段');
+    assert(js.includes('const pageY=window.scrollY'),'列表重绘前要记录阅读位置');
+    assert(js.includes('if(pageY)window.scrollTo(0,pageY)'),'列表重绘后要恢复阅读位置');
+  });
+  await test('AI 控制面四个标签、只读默认与直接执行开关都存在',async()=>{
+    const card=html.slice(html.indexOf('id="aiAssistantCard"'),html.indexOf('<section id="tab-groups"'));
+    for(const t of ['audit','bulk','upgrade','persona'])assert(card.includes('data-ai-tool="'+t+'"'),t);
+    for(const id of ['aiAuditPane','aiBulkPane','aiUpgradePane','aiPersonaPane'])assert(card.includes('id="'+id+'"'),id);
+    assert(card.includes('AI 只报告问题和建议，不会自动改配置'),'体检要说明默认只读');
+    assert(card.includes('每个任务写入前都会保留完整快照'),'批量改要说明快照');
+    assert(card.includes('生成后直接执行')&&!card.includes('id="aiBulkDirect" checked'),'直接执行默认不勾选');
+    assert(js.includes("AI_TOOLS=['draft','run','audit','bulk','upgrade','persona']"),'标签切换要认识新面板');
+    assert(js.includes("if(!$('#aiBulkDirect')?.checked&&!confirm("),'未勾直接执行时必须先确认');
+    assert(js.includes('changes,confirm:true')&&js.includes('plan=aiBulkPlan'),'应用请求必须显式 confirm 并冻结当前计划');
+    assert(js.includes("if(value==='persona'&&!aiPersonaLoaded)loadAIPersonaJobs()"),'人格标签首次打开要加载任务');
+    const personaJobs=js.slice(js.indexOf('async function loadAIPersonaJobs'),js.indexOf('async function runAIPersona'));
+    assert(personaJobs.includes("api('/api/watched'"),'人格调音台要读取监听群名称');
+    assert(personaJobs.includes('data-group-label='),'任务选项要带群名标签');
+    assert(personaJobs.includes("names.get(id)||''"),'任务选项要优先显示群昵称');
+    assert(!personaJobs.includes(".groups||'').slice(0,40)"),'任务选项不能只截断显示原始群 ID');
+    assert(card.includes('id="aiPersonaCorrection"'),'人格调音台要能输入号主真实回复');
+    assert(card.includes('id="aiPersonaCorrectBtn"'),'人格调音台要有写入风格按钮');
+    assert(card.includes('手动蒸馏')&&card.includes('不受学习开关影响'),'手动蒸馏要说明不受学习开关影响');
+    assert(js.includes("runBackground('/api/ai/persona-correction'"),'真实回复要提交到手动蒸馏接口');
+    assert(js.includes('function distillPersonaCorrection()'),'要有人格纠正蒸馏函数');
+    assert(js.includes('usePersonaCandidate('),'候选回复要能拿来对比');
+  });
+  await test('体检每条 finding 都能先征求同意再出修改计划',async()=>{
+    assert(js.includes('需要 AI 帮你改吗？'),'finding 上要有征求同意的入口');
+    assert(js.includes('function askAIFix(i)'),'要有逐条求助函数');
+    assert(js.includes("const text=`只处理任务 #${f.task_id}"),'求助指令必须限定到单个任务');
+    assert(js.includes("switchAITool('bulk')")&&js.includes('previewAIBulk()'),'同意后只生成计划，不能直接写');
+    const fn=js.slice(js.indexOf('function askAIFix(i)'),js.indexOf('async function runAIAudit'));
+    assert(!fn.includes('bulk-apply')&&!fn.includes('applyAIBulk'),'求助入口不得自动应用修改');
+    assert(js.includes('aiFindings=list'),'体检结果要留存供逐条求助');
+  });
+  await test('AI 改过的任务卡显示快照时间并可回退',async()=>{
+    app.snapTask={id:7,type:'signin',name:'快照任务',target:'@dummy',command:'/sign',win_start:'08:00',win_end:'12:00',enabled:1,ai_snapshot:{at:1796093876,source:'AI 批量改配置'}};
+    ex('autos=[snapTask];openedAutoIds=new Set([7]);renderAutoList("signin")');
+    const markup=q('#aListSign').innerHTML;
+    assert(markup.includes('回退上次修改'),'任务卡要有回退按钮');
+    assert(markup.includes('上次修改前快照'),'展开详情要显示快照时间');
+    app.api=async(...args)=>{fullCalls.push(['api',...args]);return {snapshot_at:1796093876}};
+    app.loadAutos=async()=>{};
+    ex('confirm=()=>true');
+    await ex('rollbackAISnapshot(7,accountContext())');
+    const call=fullCalls.filter(x=>x[0]==='api').at(-1);
+    assert(call&&call[1]==='/api/autos/7/rollback','回退要调单任务快照接口');
+    assert(call[2].method==='POST','回退必须 POST');
+  });
+  await test('品牌图标在顶栏和登录页展示并随四套主题换色',async()=>{
+    assert(html.includes('<span class="brand-mark" aria-hidden="true">'),'顶栏左上角要有图标');
+    assert(html.includes('brand-mark brand-mark-lg'),'登录面板要有大图标');
+    const preview=html.slice(html.indexOf('id="previewGate"'),html.indexOf('id="loginGate"'));
+    assert(preview.includes('pv-mark')&&preview.includes('brand-mark'),'未登录展示页要有图标');
+    const header=html.slice(html.indexOf('<header>'),html.indexOf('</header>'));
+    assert(header.includes('brand-mark')&&header.indexOf('brand-mark')<header.indexOf('logo-title'),'图标要在标题左侧');
+    assert(html.includes('rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,'),'浏览器标签页要有内联图标');
+    const tokens=['--brand-tile:#527923','--brand-tile:#7bab46','--brand-tile:#23231f','--brand-tile:#d9d3c1','--brand-tile:#b9771f','--brand-tile:#7c6bff','--brand-tile:#a9631a','--brand-tile:#ffbd66'];
+    for(const t of tokens)assert(html.includes(t),'缺少品牌配色 '+t);
+    assert(html.includes('.brand-mark .bm-tile{fill:var(--brand-tile)}'),'图标底色要跟随主题变量');
+    assert(html.includes('.brand-mark .bm-ink{fill:var(--brand-ink)}'),'图形颜色要跟随主题变量');
+    assert(html.includes('@media(max-width:560px)')&&html.includes('.brand-mark{width:22px;height:22px}'),'手机端图标要缩小');
+    assert(fs.existsSync(path.join(__dirname,'../assets/logo.svg'))&&fs.existsSync(path.join(__dirname,'../assets/logo-amber.svg')),'仓库要有两版 logo');
+    const readme=fs.readFileSync(path.join(__dirname,'../README.md'),'utf8');
+    assert(readme.includes('<img src="assets/logo.svg"'),'README 顶部要展示图标');
+  });
+  await test('总览标题补上与自动化一致的 SVG 图标',async()=>{
+    const ov=html.slice(html.indexOf('id="tab-overview"'),html.indexOf('id="tab-autos"'));
+    const title=ov.match(/<h1>([\s\S]*?)<\/h1>/);
+    assert(title&&title[1].includes('<svg viewBox="0 0 24 24" aria-hidden="true">'),'总览标题要有 SVG 图标');
+    assert(title&&(title[1].match(/<rect /g)||[]).length===4,'总览图标应为 2×2 仪表盘');
+    assert(html.includes('.page-head h1 svg{'),'标题图标要复用主题描边样式');
+    assert(html.includes('.page-head h1{font-size:23px;font-weight:700;letter-spacing:-.3px;display:flex;align-items:center;gap:8px}'),'标题与图标要横排居中对齐');
+  });
+  await test('iOS 添加到主屏幕使用项目 logo 而不是字母占位',async()=>{
+    assert(html.includes('rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon-180x180.png?v=2"'),'要声明带缓存破坏的 apple-touch-icon');
+    assert(html.includes('rel="apple-touch-icon-precomposed"'),'要兼容 precomposed 声明');
+    assert(html.includes('name="apple-mobile-web-app-title"'),'要声明主屏幕名称');
+    assert(html.includes('rel="manifest" href="/manifest.webmanifest"'),'要声明 Web App manifest');
+    for(const f of ['apple-touch-icon-180x180.png','icon-180.png','icon-192.png','icon-512.png'])assert(fs.existsSync(path.join(__dirname,'../web',f)),'缺少主屏幕图标 '+f);
+    const main=fs.readFileSync(path.join(__dirname,'../main.py'),'utf8');
+    assert(main.includes('@app.get("/apple-touch-icon.png")')&&main.includes('@app.get("/apple-touch-icon-180x180.png")'),'apple-touch-icon 要有公开路由');
+    assert(main.includes('@app.get("/manifest.webmanifest")'),'manifest 要有公开路由');
+    assert(main.includes('"src": "/icon-180.png"')&&main.includes('"src": "/icon-192.png"')&&main.includes('"src": "/icon-512.png"'),'manifest 要列出 180/192/512 图标');
+    assert(main.includes('"id": "/"'),'manifest 要有稳定 id');
+  });
+  await test('服务器管理支持面板安装宿主 Agent 并标明资源占用',async()=>{
+    const consolePy=fs.readFileSync(path.join(__dirname,'../server_console.py'),'utf8');
+    const serverJs=fs.readFileSync(path.join(__dirname,'../web/static/server.js'),'utf8');
+    assert(html.includes('id="serverInstallPw"')&&html.includes('serverInstallAgent()'),'缺失 Agent 时要有密码输入和面板安装按钮');
+    assert(html.includes('约 35 MB')&&html.includes('常驻约 50 MB')&&html.includes('3–8 MB'),'要写明磁盘、常驻内存和终端会话增量');
+    assert(serverJs.includes("'/api/server/agent/install'"),'面板安装要调专用接口');
+    assert(consolePy.includes('@router.post("/agent/install"'),'后端要有 Agent 安装接口');
+    assert(consolePy.includes('Path("/.dockerenv")')&&consolePy.includes('os.geteuid() != 0'),'Docker 和非 root 必须拒绝面板安装');
+    assert(fs.existsSync(path.join(__dirname,'../agent/install.sh')),'仓库要带宿主 Agent 安装脚本');
+  });
+  await test('Agent 面板安装有后台进度、错误提示和离开页面续传',async()=>{
+    const serverJs=fs.readFileSync(path.join(__dirname,'../web/static/server.js'),'utf8');
+    const consolePy=fs.readFileSync(path.join(__dirname,'../server_console.py'),'utf8');
+    const installSh=fs.readFileSync(path.join(__dirname,'../agent/install.sh'),'utf8');
+    assert(html.includes('id="serverInstallProgress"')&&html.includes('id="serverInstallBar"'),'安装要有进度条');
+    assert(html.includes('data-install-step="precheck"')&&html.includes('data-install-step="deps"')&&html.includes('data-install-step="done"'),'安装要展示分步进度');
+    assert(serverJs.includes("'/api/server/agent/install/status?job_id='")&&serverJs.includes('resumeInstall()'),'刷新或离开页面后要能续上安装进度');
+    assert(serverJs.includes('refreshAfterInstall(seq)')&&serverJs.includes('attempt < 6'),'安装成功后要连续重试检测 Agent，避免停在正在重新检测');
+    assert(serverJs.includes('agent_outdated')&&serverJs.includes('宿主 Agent 版本过旧'),'面板要识别旧宿主 Agent 并提示升级，避免终端 403');
+    assert(serverJs.includes('面板密码错误，请重新输入')&&serverJs.includes("error.status === 403"),'密码错误要有明确提示');
+    assert(consolePy.includes('@router.get("/agent/install/status")')&&consolePy.includes('_run_install_job'),'后端要提供后台安装任务和状态接口');
+    assert(html.includes('tgpInstallClick()')&&html.includes('页面脚本版本过旧'),'安装按钮要在旧静态脚本缺失时给出反馈并重载');
+    const mainPy=fs.readFileSync(path.join(__dirname,'../main.py'),'utf8');
+    assert(mainPy.includes('_version_static_assets')&&mainPy.includes('?v={version}'),'首页下发静态资源要带版本号，避免 CDN 旧 JS 缓存');
+    assert(installSh.includes('##TGP_STEP|')&&installSh.includes('step deps 42'),'安装脚本要输出分步进度标记');
+  });
+  await test('服务器管理提供 root 交互终端',async()=>{
+    const serverJs=fs.readFileSync(path.join(__dirname,'../web/static/server.js'),'utf8');
+    const consolePy=fs.readFileSync(path.join(__dirname,'../server_console.py'),'utf8');
+    const hostPy=fs.readFileSync(path.join(__dirname,'../host_agent.py'),'utf8');
+    assert(html.includes('data-svc-tab="term"')&&html.includes('id="serverTerm"'),'服务器管理要有终端页签和容器');
+    assert(html.includes('svc-term-window')&&html.includes('svc-term-lights')&&html.includes('id="serverTermScreen"'),'终端要采用 macOS 窗口结构（标题栏、红绿灯、独立屏幕）');
+    assert(serverJs.includes('serverTermDims')&&serverJs.includes("background: termCssVar(style, '--panel'"),'终端标题栏要显示实时行列数，xterm 背景取主题面板色以保证对比度');
+    assert(serverJs.includes('fontSize: compact ? 9 : 13'),'移动端终端要压到 9px，避免列数太少导致长行反复折行');
+    assert(html.includes('svc-term-keys')&&html.includes("serverTermKey('ctrlc')")&&html.includes("serverTermKey('left')"),'移动端终端要提供 Ctrl+C 和方向键等常用键');
+    assert(serverJs.includes("name === 'pgup'")&&serverJs.includes('scrollPages(')&&serverJs.includes('? -1 : 1'),'快捷键栏的 PageUp / PageDown 要滚动本地回显');
+    assert(html.includes("serverTermKey('ctrlo')")&&html.includes("serverTermKey('ctrlx')")&&html.includes('>保存<')&&html.includes('>退出<'),'快捷键栏要提供 nano 保存和退出');
+    const dirOrder=['up','left','down','right'].map(k=>html.indexOf("serverTermKey('"+k+"')"));
+    assert(dirOrder.every((v,i)=>v>0&&(!i||v>dirOrder[i-1])),'方向键按 ↑ / ← ↓ → 的倒 T 顺序排列');
+    assert(html.includes("serverTermKey('ctrla')")&&html.includes("serverTermKey('ctrle')")&&html.includes("serverTermKey('ctrlr')"),'快捷键栏要提供行首、行尾和历史搜索');
+    const termKeyRows=(html.match(/class="svc-key-row"[\s\S]*?<\/div>/g)||[]);
+    assert(termKeyRows.length===2&&(termKeyRows[0].match(/class="svc-key"/g)||[]).length===9&&(termKeyRows[1].match(/class="svc-key"/g)||[]).length===7,'快捷键栏上排 9 个键、下排 7 个键');
+    assert((html.match(/svc-key-arrow/g)||[]).length===4,'方向键要排成上、左下右的倒 T 形');
+    assert(termKeyRows[0].includes("serverTermKey('home')")&&termKeyRows[0].includes("serverTermKey('up')")&&termKeyRows[0].includes("serverTermKey('end')")&&termKeyRows[1].includes("serverTermKey('left')")&&termKeyRows[1].includes("serverTermKey('down')")&&termKeyRows[1].includes("serverTermKey('right')"),'上排是 Home ↑ End，下排是 ← ↓ →');
+    const serverCss=fs.readFileSync(path.join(__dirname,'../web/static/server.css'),'utf8');
+    assert(serverCss.includes('perspective(70px) rotateX(5deg)')&&serverCss.includes('inset -2px -4px 0 rgba(255,255,255,.32)'),'快捷键要采用 Uiverse 黑色键帽的 3D 倾角、底边高光与内阴影');
+    assert(serverCss.includes('.svc-key.is-pressed')&&!serverCss.includes('outline:2px solid #7dd3fc'),'快捷键按压要由 pointer 状态驱动，不能再显示蓝色选中描边');
+    assert(serverJs.includes('bindTermKeyPress()')&&serverJs.includes("classList.contains('svc-key')"),'快捷键按下要加 is-pressed，发送后主动移除按钮焦点');
+    assert(serverCss.includes('background-color:var(--acc-deep)')&&serverCss.includes('background:var(--panel)'),'终端与键帽要跟随面板主题色，不能写死深色');
+    assert(serverJs.includes('function termTheme()')&&serverJs.includes("attributeFilter: ['data-theme', 'data-palette']"),'xterm 前景、光标与选区要随主题/调色板切换');
+    assert(html.includes('/static/vendor/xterm.js')&&html.includes('/static/vendor/addon-fit.js')&&html.includes('/static/vendor/xterm.css'),'终端要引用 vendored xterm 资源');
+    assert(html.includes('serverTermReconnect()')&&html.includes('serverTermClear()'),'终端要有重连和清屏按钮');
+    assert(serverJs.includes("'/api/server/pty?cwd=%2F'")&&serverJs.includes('new window.Terminal'),'前端要连接面板 PTY 代理并初始化 xterm');
+    assert(serverJs.includes('new TextEncoder().encode(data)')&&serverJs.includes("type: 'resize'"),'终端输入和 resize 要发送给宿主');
+    assert(consolePy.includes('@router.websocket("/pty")')&&consolePy.includes('main.session_ok(panel_token)'),'PTY 代理必须校验面板会话');
+    assert(hostPy.includes('@app.websocket("/v1/pty")')&&hostPy.includes('pty.openpty()')&&hostPy.includes('TIOCSCTTY'),'宿主 Agent 要提供带控制终端的 PTY');
+    for(const f of ['xterm.js','addon-fit.js','xterm.css','LICENSE.xterm'])assert(fs.existsSync(path.join(__dirname,'../web/static/vendor',f)),'缺少 vendored 终端资源 '+f);
+  });
+  await test('服务器管理阶段 3：批量、回收站、压缩与分片上传',async()=>{
+    const html=fs.readFileSync(path.join(__dirname,'../web/index.html'),'utf8');
+    const serverJs=fs.readFileSync(path.join(__dirname,'../web/static/server.js'),'utf8');
+    const consolePy=fs.readFileSync(path.join(__dirname,'../server_console.py'),'utf8');
+    const hostPy=fs.readFileSync(path.join(__dirname,'../host_agent.py'),'utf8');
+    const serverCss=fs.readFileSync(path.join(__dirname,'../web/static/server.css'),'utf8');
+    assert(html.includes('id="serverBatchBar"')&&html.includes('serverArchiveSelected(\'zip\')'),'文件页要有批量选择与打包入口');
+    assert(!/svc-check[^']*<span/.test(serverJs)&&!serverCss.includes('.svc-check span'),'文件行只能保留全局圆形勾选，不能再叠一个方框');
+    assert(html.includes('id="serverTrashPane"')&&serverJs.includes('serverRestore'),'文件页要有回收站恢复入口');
+    assert(serverJs.includes('uploadChunked(')&&serverJs.includes('/api/server/files/upload/init'),'大文件要走分片上传');
+    assert(serverJs.includes("serverArchiveSelected")&&serverJs.includes("serverExtract"),'前端要接打包与解压');
+    for(const route of ['/files/trash','/files/archive','/files/extract','/files/chmod','/files/upload/init']){
+      assert(consolePy.includes('"'+route+'"'),'面板代理缺少 '+route);
+    }
+    for(const route of ['/v1/fs/trash','/v1/fs/archive','/v1/fs/extract','/v1/fs/chmod','/v1/fs/upload/init']){
+      assert(hostPy.includes('"'+route+'"'),'宿主 Agent 缺少 '+route);
+    }
+    assert(hostPy.includes('Content-Range')&&hostPy.includes('status_code=206'),'下载要支持 Range/206');
+    assert(hostPy.includes('_safe_member_name')&&hostPy.includes('路径穿越'),'解压必须防 zip-slip');
+    assert(consolePy.includes('AGENT_MIN_VERSION = "1.2.0"'),'面板最低 Agent 版本要同步');
+  });
+  await test('API 与用量支持独立 AI 出口 IP',async()=>{
+    assert(html.includes('id="aiProxyNode"')&&html.includes('saveAIProxy('),'API 与用量要有 AI 出口选择器');
+    assert(html.includes('AI 水群、不懂就问我')&&html.includes('NAS'),'说明要覆盖 NAS 和所有 AI 场景');
+    assert(html.includes("'/api/proxy/ai'"),'AI 出口保存要调专用接口');
+    const main=fs.readFileSync(path.join(__dirname,'../main.py'),'utf8');
+    assert(main.includes('@app.post("/api/proxy/ai")')&&main.includes('def ai_egress_url()'),'后端要有 AI 出口设置与解析');
+    assert(main.includes('proxy=proxy or None'),'AI API 请求必须使用独立出口');
+    assert(main.includes('model_proxy = ai_egress_url()')&&main.includes('_fetch_models_pinned(endpoint, key, address, model_proxy)'),'模型发现也要走 AI 出口');
+  });
+  await test('规则和任务支持 JSON 模板导出与导入',async()=>{
+    const main=fs.readFileSync(path.join(__dirname,'../main.py'),'utf8');
+    assert(html.includes('id="templateFile"'),'自动化页要有模板文件选择器');
+    const autoCats=html.slice(html.indexOf('id="autoCats"'),html.indexOf('</div>',html.indexOf('id="autoCats"')));
+    assert(autoCats.includes('导入模板')&&autoCats.includes('pickTemplateFile()'),'导入模板要放在筛选行内');
+    assert(!html.includes('template-bar')&&!html.includes('模板分享'),'不再保留单独的模板分享说明卡');
+    assert(html.includes("action('export','导出')"),'任务卡要有导出按钮');
+    assert(html.includes('exportRuleTemplate('),'规则菜单要有导出模板');
+    assert(html.includes("tpl.format!=='tg-persona-template'"),'导入前要校验模板格式');
+    assert(main.includes('@app.get("/api/templates/automation/{aid}")'),'要有任务模板导出接口');
+    assert(main.includes('@app.get("/api/templates/rule/{rid}")'),'要有规则模板导出接口');
+    assert(main.includes('@app.post("/api/templates/import")'),'要有模板导入接口');
+    assert(main.includes('clean["groups"] = ""')&&main.includes('clean["enabled"] = 0'),'导入必须清空群并默认停用');
+  });
+  await test('更新弹窗支持今日不再显示并跳更新中心',async()=>{
+    assert(html.includes('id="updateNotes"'),'页面要有更新日志弹窗');
+    assert(html.includes('id="sUpdPush"')&&html.includes('id="sUpdPopup"'),'通知设置要有更新推送/弹窗开关');
+    assert(html.includes('id="updHistoryList"'),'更新中心要有历史版本列表');
+    assert(js.includes('function maybeShowUpdateNotes(s)'),'进入面板要能自动弹更新日志');
+    assert(js.includes("localStorage.setItem('tgp_update_notes_hide'"),'今日不再显示要落本机日期');
+    assert(js.includes('function goUpdateCenter()')&&js.includes("goTab('settings')"),'弹窗主按钮要跳更新中心');
+    assert(js.includes("api('/api/version/changelog')")&&js.includes("api('/api/version/history?limit=10')"),'弹窗和历史要读对应接口');
+    const main=fs.readFileSync(path.join(__dirname,'../main.py'),'utf8');
+    const updater=fs.readFileSync(path.join(__dirname,'../updater.py'),'utf8');
+    assert(main.includes('@app.get("/api/version/changelog")')&&main.includes('@app.get("/api/version/history")'),'后端要有日志和历史接口');
+    assert(main.includes('async def update_watch_loop()')&&main.includes('update_watch_task = asyncio.create_task(update_watch_loop())'),'后台要常驻检查更新');
+    assert(main.indexOf('update_watch_task = asyncio.create_task(update_watch_loop())')<main.indexOf('await asyncio.gather(*(restore(runtime)'),'更新巡检不能排在账号恢复后面');
+    assert(updater.includes('def changelog_history(limit=10)')&&updater.includes('def changelog_since('),'历史与跨版本日志要有解析函数');
+  });
+  await test('观看保号可选择下一次观看来源与指定剧集',async()=>{
+    const backend=fs.readFileSync(path.join(__dirname,'../emby_keepalive.py'),'utf8');
+    assert(html.includes('id="eWatchMode"')&&html.includes('id="eSeriesPick"'),'任务表单要有下一次观看选择');
+    assert(html.includes('value="latest"')&&html.includes('value="continue"')&&html.includes('value="series"'),'三种观看来源都要有');
+    assert(html.includes('function eWatchModeSync()')&&html.includes('function openEmbySeriesPicker()'),'切换来源要能展开指定剧选择');
+    assert(html.includes('function pickEmbySeries(btn)')&&html.includes("openEmbySearch(embyEditingId,'series')"),'指定剧要复用搜索弹窗');
+    assert(html.includes("watch_mode:$('#eWatchMode').value")&&html.includes("watch_series_id:$('#eSeriesId').value.trim()"),'保存要带观看来源字段');
+    assert(html.includes('function embyWatchText(a)'),'账号卡要显示观看来源');
+    assert(html.includes("clean.disabled=mode==='series'"),'指定剧模式要禁用清理进度');
+    assert(backend.includes('WATCH_MODES = ("latest", "continue", "series")')&&backend.includes('CONTINUE_PERCENT = 70'),'后端要有观看来源与 70% 阈值');
+    assert(backend.includes('Filters=IsResumable')&&backend.includes('"SortBy": "DatePlayed"'),'继续观看要按 Emby 官方播放历史接口查询');
+    assert(backend.includes('"ParentId": series_id')&&backend.includes('ordered_episodes('),'指定剧要按 ParentId 取完整剧集并排序');
+    assert(backend.includes('item_can_resume(')&&backend.includes('next_episode_of(')&&backend.includes('build_series_plan('),'后端要有续播/下一集/指定剧游标');
+    assert(backend.includes('当前集所有版本都播不了，尝试下一集'),'全版本失败要换下一集');
+    assert(backend.includes('series_done_at')&&backend.includes('_finish_finished_series'),'指定剧完结要落库并回退最新入库');
+    assert(backend.includes('任务已自动切回「最新入库」'),'完结通知要说明已切回最新入库');
+    assert(html.includes('id="embySeriesDoneModal"')&&html.includes('embySeriesDoneShown'),'完结提醒每次开面板都要强提醒且本次可关闭');
+    assert(html.includes('上次指定剧')&&html.includes('已看完，已切回最新入库'),'账号卡也要保留完结提醒');
+    assert(html.includes('watch_next_episode_label')&&html.includes('id="eSeriesNext"'),'指定剧任务卡和详情要显示准备看第几集');
+    assert(!html.includes('introItem=targetName||await kaLastItem(id)'),'预演不能用上一次的旧片名');
+    assert(html.includes('正在打开资源库')&&html.includes('正在打开剧集'),'预演固定文案要改成打开资源库和打开剧集');
+    assert(html.includes('id="kaWindowOn"')&&html.includes('id="kaWindowStart"')&&html.includes('id="kaWindowEnd"'),'保活中心要有总时间范围');
+    assert(html.includes('class="ka-window-row"')&&html.includes('id="kaWindowStart"')&&html.includes("openTimePicker('kaWindowStart')")&&html.includes("openTimePicker('kaWindowEnd')"),'保活中心时间范围要复用现有自绘时间滚轮');
+    assert(!html.includes('openKaTimeSheet(')&&!html.includes('class="time-row"'),'保活中心不再保留旧版底部双列时间组件');
+    assert(html.includes("window_enabled:Number")&&html.includes("window_start:$('#kaWindowStart').value"),'总时间范围要随设置保存');
+    assert(html.includes('id="eCapWindows"')&&html.includes('id="kaCapWindows"')&&html.includes('addEmbyCapWindow()')&&html.includes('addKaCapWindow()'),'任务和保活中心都要有可无限新增的开 App 时间段');
+    assert(html.includes("cap_windows:collectCapWindowList('eCapWindows')")&&html.includes("cap_global_windows:collectCapWindowList('kaCapWindows')"),'任务和全局开 App 时间段都要随保存提交');
+    assert(backend.includes('async def tick_capability_pings(')&&backend.includes('_ensure_cap_ping_rows(')&&backend.includes('CAP_PING_PRE_SEC'),'后端要独立调度 Capabilities 并支持排期前 10 分钟额外一次');
+    assert(!backend.includes('cap_ok = await _report_capabilities(client, base, headers, token)'),'正式播放链路不再夹带 Capabilities');
+    assert(backend.includes('def in_watch_window(')&&backend.includes('def next_window_start('),'后端要按总时间范围判断并推迟排期');
+  });
+  await test('面板时间与日期控件统一复用自绘组件',async()=>{
+    assert(html.includes("customElements.define('dt-picker'")&&html.includes('function openTimePicker(id, seconds)'),'要同时提供日期时间组件和带秒的时间滚轮');
+    for(const id of ['waterAiSkillUnlimitedStart','waterAiSkillUnlimitedEnd','waterAiSkillDeepStart','waterAiSkillDeepEnd','peopleHistoryStart','peopleHistoryEnd'])assert(html.includes('id="'+id+'"')&&html.includes(`<dt-picker id="${id}"`),'日期时间字段要使用 dt-picker：'+id);
+    assert(html.includes('id="date" type="date"')&&html.includes('id="time" value="00:00:00"')&&html.includes("openTimePicker('time', true)"),'自定义任务要改成日期和时分秒两个控件');
+    assert(!html.includes('id="cTriggerDate"')&&!html.includes('id="cTriggerTime"')&&!html.includes('id="cTriggerSecond"'),'自定义任务旧的三段触发控件要全部移除');
+    assert(html.includes("$('#date').value")&&html.includes("$('#time').value"),'自定义任务保存要直接读 date 和 time');
+    for(const id of ['kWinStart','kWinEnd','kaWindowStart','kaWindowEnd','unifiedBackupTime','autoBackupTime','sDigestTime','sQuietStart','sQuietEnd','waterAiSkillUploadTime','waterAiSkillDistillTime','knowledgeUploadTime','friendsUploadTime'])assert(html.includes(`id="${id}"`)&&html.includes(`openTimePicker('${id}')`),'纯时间字段要复用时间滚轮：'+id);
+    assert(html.includes('class="time-triple notify-times"')&&html.includes('class="ka-window-row"')&&html.includes('.notify-times>div:first-child{grid-column:1/-1}')&&html.includes('.ka-window-row>div:first-child{grid-column:1/-1}'),'推送汇总和保活范围要先整行，其余两个时间再并排');
+    assert(html.includes('id="waterAiSkillUploadEnabled"')&&html.includes('id="waterAiSkillDistillEnabled"')&&html.indexOf('id="waterAiSkillUploadTime"')>html.indexOf('id="waterAiSkillDistillEnabled"'),'上传和提炼要先排两个开关，再排两个时间');
+    assert(!html.includes('type="datetime-local"'),'目标日期时间字段不能再保留原生 datetime-local');
+  });
+  await test('观看保号编辑已有账号时先加载并回填身份模板',async()=>{
+    // 前面的用例把 loadEmbyTemplates 替换成空实现，这里恢复真实实现。
+    ex(slice('function loadEmbyTemplates(){','async function loadEmbyAccounts(){'));
+    const seen=[];
+    app.api=async p=>{
+      seen.push(p);
+      if(p==='/api/emby/templates')return {templates:[{key:'senplayer',name:'SenPlayer',client:'SenPlayer',version:'2.0.5',device:'iPhone',ua:'SenPlayer/2.0.5'}]};
+      throw new Error('unexpected '+p);
+    };
+    ex("embyTemplates=[];embyTemplatesPromise=null;embyEditingId=null;embyAccounts=[{id:7,name:'已有账号',base_url:'https://emby.example',username:'u',template_key:'senplayer',client:'EplayerX',version:'10.0.22',device:'iPhone',device_id:'keep-id',ua:'EplayerX/10.0.22',watch_mode:'latest',interval_days:3,stream_cap_mb:400,duration:{},enabled:1}]");
+    await ex('openEmbyForm(7)');
+    assert.strictEqual(q('#eTpl').value,'senplayer','编辑已有账号时要回填 template_key');
+    assert.strictEqual(q('#eClient').value,'EplayerX','打开时仍显示账号当前身份，等待用户主动套用模板');
+    ex("embyTemplates=[];embyTemplatesPromise=null");
+    await ex("applyEmbyTemplate('senplayer')");
+    assert.strictEqual(q('#eTpl').value,'senplayer','点套用后下拉要同步选中模板');
+    assert.strictEqual(q('#eClient').value,'SenPlayer');
+    assert.strictEqual(q('#eVersion').value,'2.0.5');
+    assert(seen.filter(p=>p==='/api/emby/templates').length>=2,'模板未加载时点套用要能补拉');
+  });
+  await test('观看保号设备预设按模板显示真机名并校验 Hills 版本',async()=>{
+    assert(html.includes('id="eDevicePick"')&&html.includes('id="eTplBehavior"')&&html.includes('id="eDeviceHint"'),'身份模板下面要有只读说明和设备预设');
+    assert(html.includes('function renderEmbyDevicePicker(')&&html.includes('function applyEmbyDevice('),'缺少设备预设渲染和写入函数');
+    assert(html.includes('const deviceError=embyDeviceError(tpl,device,ua)')&&html.includes('body.device=device'),'保存模板账号时也要提交 device 并做前端校验');
+    ex("embyTemplates=[{key:'hills',name:'Hills',client:'Hills',version:'1.11.0',device:'PD2608',ua:'Hills/1.11.0 (android; 17)',device_form:'PD',behavior:'三件套带 auth query',device_options:[{name:'vivo X500 Pro',code:'PD2608',android:'17'},{name:'iQOO 10',code:'PD2217',android:'15'}]},{key:'rex',name:'Rex',client:'Rex',version:'1.2',device:'iPhone17,2',ua:'Rex-Standard/1.2',device_form:'iPhoneXX,X',behavior:'无 query',device_options:[{name:'iPhone 16 Pro Max',code:'iPhone17,2'},{name:'iPhone 18 Pro Max',code:'iPhone19,7'}]}]");
+    ex("renderEmbyDevicePicker('hills','PD2217',true)");
+    assert(q('#eDevicePick').innerHTML.includes('vivo X500 Pro')&&q('#eDevicePick').innerHTML.includes('PD2217'),'设备下拉要显示真机名和代号');
+    assert.strictEqual(q('#eDevicePick').value,'PD2217','编辑旧账号时要选中当前设备');
+    q('#eTpl').value='hills';q('#eDevice').value='PD2217';q('#eUa').value='Hills/1.11.0 (android; 17)';
+    ex("applyEmbyDevice('PD2217')");
+    assert.strictEqual(q('#eUa').value,'Hills/1.11.0 (android; 15)','选 iQOO 10 要自动把 Hills UA 改成 Android 15');
+    assert(ex("embyDeviceError(embyTemplates[0],'PD2608','Hills/1.11.0 (android; 16)')").includes('不能降级'),'X500 写 16 前端要拦');
+    assert(ex("embyDeviceError(embyTemplates[0],'PD2217','Hills/1.11.0 (android; 16)')").includes('iQOO 10'),'iQOO 10 写 16 前端要拦');
+    assert.strictEqual(ex("embyDeviceError(embyTemplates[0],'PD2608','Hills/1.11.0 (android; 17)')"),'','X500 17 应通过');
+    assert(ex("embyDeviceError(embyTemplates[1],'iPhone','Rex-Standard/1.2')").includes('iPhoneXX,X'),'Rex 通用 iPhone 前端要拦');
+    assert.strictEqual(ex("embyDeviceError(embyTemplates[1],'iPhone17,2','Rex-Standard/1.2')"),'','Rex 具体机型应通过');
+  });
+  await test('观看保号任务状态已启用时直接显示下次排期',async()=>{
+    assert(html.includes("if(!a.enabled)return ['off','未启用']"),'未启用才显示状态文字');
+    assert(html.includes("const next=a.next_run_at?`下次 ${embyFmt(a.next_run_at)}`:'待首次执行'"),'已启用要生成下次排期文案');
+    assert(!html.includes("'已启用 · 下次 '"),'状态里不能再出现已启用前缀');
+  });
+  await test('观看保号任务编辑支持设置图标',async()=>{
+    assert(html.includes('id="eIconUrl"')&&html.includes('id="eIconPreview"'),'观看保号表单要有图标 URL 和预览');
+    assert(html.includes('function renderEmbyIconPreview()')&&html.includes('function openEmbyIconPicker()'),'要能预览和打开图标库');
+    assert(html.includes("icon_url:$('#eIconUrl').value.trim()"),'保存账号时要带 icon_url');
+    assert(html.includes("if(body.icon_url&&!safeHttpUrl(body.icon_url))"),'前端也要拦截非 HTTP(S) 图标');
+    assert(html.includes('data-emby-task-icon'),'账号卡要挂图标占位');
+    assert(html.includes('holder.appendChild(makeTaskIcon(a.name,a.icon_url))'),'账号卡要渲染任务图标');
+  });
+  await test('保活中心排期按由近到远排列',async()=>{
+  await test('保活中心立即执行复用自定义确认框并支持取消与排队',async()=>{
+    assert(html.includes('data-ka-run="${a.id}"'),'保活中心排期卡要有立即执行按钮');
+    assert(html.includes('class="ka-fold-head ka-sched-head"'),'排期卡头部要单独布局');
+    assert(html.includes('data-ka-sched-icon="${a.id}"'),'排期卡左侧要挂账号图标占位');
+    assert(html.includes('class="ka-sched-next"')&&html.includes('class="ka-sched-arrow"'),'下次排期要左移，展开三角要独占一列');
+    assert(html.indexOf('class="s ka-sched-rel"')<html.indexOf('class="ka-sched-next"'),'下次排期要排在约 xxx 天后下面');
+    assert(html.includes('.ka-sched-head .ka-now-btn{padding:6px 12px;font-size:11px;min-height:32px;border-radius:9px;margin-left:4px}'),'立即执行按钮要放大并左移');
+    assert(html.includes('.ka-sched-arrow{flex:0 0 26px;align-self:stretch;display:flex;align-items:center;justify-content:center;margin-left:2px}'),'展开三角要居中独占');
+    assert(html.includes('.ka-sched-head .task-icon{width:32px;height:32px}'),'排期卡图标要略微放大');
+    assert(html.includes("holder.appendChild(makeTaskIcon(a.name,a.icon_url))"),'排期卡要渲染账号图标');
+    assert(html.includes('if(schedSig!==kaSchedRenderSig)')&&html.includes('data-ka-sched-rel="${a.id}"'),'2 秒轮询要按签名跳过重绘，只原地更新相对时间');
+    assert(html.includes('function requestEmbyImmediate(id,btn)'),'缺少立即执行交互函数');
+    const code=slice('async function requestEmbyImmediate(id,btn){','async function kaLastItem(accountId){');
+    assert(!/\bconfirm\(/.test(code),'立即执行不能使用原生 confirm');
+    assert(code.includes("title:'当前已有任务在执行'"),'并发已满时要用自定义确认文案');
+    assert(code.includes('pcConfirm('),'并发已满时要复用 pcConfirm 弹窗');
+    const oldApi=app.api,oldRefresh=app.refreshKaCenter,oldToast=app.toast;
+    try{
+      ex("refreshKaCenter=async()=>{};embyAccounts=[{id:3,name:'账号C'}];__toasts=[];toast=(...a)=>__toasts.push(a)");
+      const requests=[];app.api=async(p,o)=>{requests.push([p,JSON.parse(o.body||'{}')]);return requests.length===1?{state:'needs_confirm',running:1,concurrency:1}:{state:'queued',job_id:9}};
+      pcBox.v=false;
+      await ex('requestEmbyImmediate(3,null)');
+      assert.strictEqual(requests.length,1,'取消确认后不能发第二次请求');
+      assert.deepStrictEqual(requests[0],['/api/emby/accounts/3/immediate',{}]);
+      assert(fullCalls.some(c=>c[0]==='pcConfirm'&&c[1]==='当前已有任务在执行'),'要弹自定义确认框');
+      pcBox.v=true;requests.length=0;
+      await ex('requestEmbyImmediate(3,null)');
+      assert.strictEqual(requests.length,2,'确认后要提交 confirm=true');
+      assert.deepStrictEqual(requests[1],['/api/emby/accounts/3/immediate',{confirm:true}]);
+      assert(ex('__toasts').some(x=>String(x[0]).includes('当前任务结束后立即执行')),'确认后要提示已进入等待队列');
+    }finally{app.api=oldApi;app.refreshKaCenter=oldRefresh;app.toast=oldToast}
+  });
+    assert(html.includes('function kaScheduleOrder(a,b)'),'排期排序要收口成独立函数');
+    assert.strictEqual((html.match(/\.sort\(kaScheduleOrder\)/g)||[]).length,2,'刷新和渲染两处都要按同一顺序');
+    assert(ex("kaScheduleOrder({id:2,next_run_at:'2000'},{id:1,next_run_at:'1000'})")>0,'后面的时间必须排在更远的位置');
+    assert(ex("kaScheduleOrder({id:2,next_run_at:1000},{id:1,next_run_at:2000})")<0,'更近的时间必须排在前面');
+  });
+  await test('长任务提交后台 job 并轮询到完成结果',async()=>{
+    ex("selectedAccount='bg-job';accountEpoch++");
+    const calls=[];app.api=async(p,o)=>{calls.push([p,o]);if(p==='/api/demo-long')return {ok:true,queued:true,job_id:'job-1'};if(p==='/api/jobs/job-1')return {ok:true,job:{status:'done',result:{ok:true,value:9}}};throw new Error('unexpected '+p)};
+    app.pageIsHidden=()=>false;
+    const data=await ex("runBackground('/api/demo-long',{x:1})");
+    assert.strictEqual(data.value,9);
+    assert.strictEqual(calls[0][0],'/api/demo-long');assert.strictEqual(calls[0][1]._background,true);assert.strictEqual(calls[0][1].body,'{"x":1}');
+    assert.strictEqual(calls[1][0],'/api/jobs/job-1');
+    assert(js.includes("runBackground('/api/ai/persona-preview'")&&js.includes("runBackground('/api/ai/persona-correction'"),'人格调音台要走后台');
+    assert(js.includes("runBackground('/api/autos/'+id+'/test'")&&js.includes("runBackground('/api/web-signins/'+id+'/run'"),'任务测试和网页签到要走后台');
+    assert(js.includes("runBackground('/api/ai/bulk-apply'")&&js.includes("runBackground('/api/ai/flock/skill/'+action")&&js.includes("runBackground('/api/ai/flock/study/layers'"),'批量应用、提炼和分层要走后台');
+  });
+  await test('原生选择框全部接入自绘智能选择器',async()=>{
+    const selects=(html.match(/<select\b/g)||[]).length;
+    assert.strictEqual(selects,55,'页面原生 select 数量应保持 55 个');
+    assert(html.includes('<style id="cs-select-styles">'),'缺少自绘选择器样式');
+    assert(html.includes('.cs-native{position:absolute!important'),'原生 select 必须视觉隐藏但保留表单值');
+    assert(html.includes('var FORCE_SHEET=new Set(['),'动态数据类 select 必须强制走底部面板');
+    assert(html.includes('function canSegment(select)'),'缺少短枚举分段判定');
+    assert(html.includes("var labels=options.map(function(option){return option.label})"),'分段判定必须基于真实 option 文案');
+    assert(html.includes('function openSheet(select,trigger)'),'缺少底部选择面板');
+    assert(html.includes('sheetSearchWrap.hidden=!searchable'),'长列表必须按选项数量显示搜索');
+    assert(html.includes("select.dispatchEvent(new Event('input'"),'选择后必须派发 input');
+    assert(html.includes("select.dispatchEvent(new Event('change'"),'选择后必须派发 change');
+    assert(html.includes('new MutationObserver(function(){syncSelect(select)})'),'动态 options 必须同步自绘控件');
+    assert(html.includes('.cs-sheet-search input{width:100%;min-height:43px;border:0!important'),'搜索框不能被全局 input 边框撑成双层');
+    assert(html.includes('document.addEventListener(\'reset\''),'表单 reset 后要恢复自绘控件显示');
+    assert(html.includes('<option value="0">不限制时间段</option><option value="1">只在时间段内</option>'),'保活时间范围两个选项文案必须等长，避免窄列换行不均');
+    for(const snippet of [
+      '<option value="all">全部通知</option><option value="fail">仅失败时</option><option value="off">都不通知</option>',
+      '<option value="all">全部</option><option value="pinned">已固定</option><option value="unpinned">未固定</option>',
+      '<option value="any">任何人</option><option value="bot">仅Bot</option><option value="user">仅用户</option>',
+      '<option value="60">分钟</option><option value="3600">小时</option><option value="86400">天数</option>'
+    ])assert(html.includes(snippet),'分段选项文案长度必须统一');
+    assert(html.includes("'aiProviderModelList','aiProviderProfile'"),'客户端伪装选项应走底部面板，避免四个不等长分段');
+  });
+  await test('自绘选择器修复顶栏皮肤、面板方角与自动弹原生菜单',async()=>{
+    assert(!html.includes('<header class="cs-sheet-head">'),'面板头不能使用 header 标签，否则会继承全局深色矩形底');
+    assert(html.includes('<div class="cs-sheet-head">'),'面板头应改为普通 div');
+    assert(/\.cs-sheet\{[^}]*overflow:hidden/.test(html),'底部面板必须裁切圆角内的背景');
+    assert(html.includes('#accountTop+.cs-control.cs-header .cs-trigger{'),'顶栏自绘触发器必须单独定义基础皮肤');
+    assert(html.includes('html[data-component="focus"] #accountTop+.cs-control.cs-header .cs-trigger'),'专注组件皮肤必须覆盖顶栏自绘触发器');
+    assert(html.includes('html[data-component="sketch"] #accountTop+.cs-control.cs-header .cs-trigger'),'手绘组件皮肤必须覆盖顶栏自绘触发器');
+    assert(!html.includes("$('#pTarget').focus()"),'打开诗词签到时不能聚焦原生 select，iOS 会自动弹系统菜单');
+    assert(!html.includes("$('#gdGroup').focus()"),'打开防群验证时不能聚焦原生 select，iOS 会自动弹系统菜单');
+  });
+  await test('顶栏长账号名先收缩省略，退出按钮不被顶出',async()=>{
+    assert(/header>\.logo\{flex:0 0 auto;min-width:0;overflow:hidden\}/.test(html),'顶栏 Logo 不能挤占右侧操作区');
+    assert(/#accountTop\+\.cs-control\.cs-header\{[^}]*flex:0 1 auto[^}]*min-width:48px/.test(html),'账号选择器必须可收缩并保留最小可点宽度');
+    assert(/#accountTop\+\.cs-control\.cs-header \.cs-value\{[^}]*text-overflow:ellipsis/.test(html),'长账号名必须省略而不是撑宽顶栏');
+    assert(/#hdrSet #btnPanelOut\{flex:0 0 auto\}/.test(html),'退出按钮必须固定宽度，不能被账号名顶出屏幕');
+  });
+  await test('手机端按钮组统一网格与任务更多菜单',async()=>{
+    assert(html.includes('<style id="button-layout-unified">'),'缺少统一按钮布局样式');
+    const css=html.slice(html.indexOf('<style id="button-layout-unified">'),html.indexOf('</style>',html.indexOf('<style id="button-layout-unified">')));
+    assert(css.includes('.ui-actions{display:grid!important'),'动作组必须是两列网格');
+    assert(css.includes('.ui-actions>button:only-child'),'单按钮必须占满整行');
+    assert(css.includes('.ui-actions>button:last-child:nth-child(odd)'),'奇数组末项必须占满整行');
+    assert(css.includes('.ui-task-actions'),'任务卡底栏必须有固定四列');
+    assert(css.includes('.auto-more-pop'),'更多菜单必须有独立浮层样式');
+    assert(html.includes('class="flex ui-actions ui-single"'),'签到主按钮与重跑按钮必须同组');
+    assert(html.includes('class="flex ui-actions ui-split"'),'保号主按钮与保活中心必须按 2:1 同排');
+    assert(html.includes('class="rules-head-actions ui-head-actions"'),'规则页标题按钮必须统一走标题动作区');
+    assert(js.includes("class=\"auto-actions ui-task-actions\""),'任务卡底栏必须固定试运行/停用/编辑/更多');
+    assert(js.includes('<details class="auto-more"><summary aria-label="更多操作">更多</summary>'),'任务卡必须提供更多菜单');
+    assert(js.includes('const moreActions=['),'回退/测试/复制/导出/删除必须收进更多');
+    assert(html.includes('id="button-layout-unified-js"'),'缺少按钮组归一化脚本');
+  });
+  await test('自动页状态区圆点、时间与占位对齐',async()=>{
+    assert(js.includes('function mAutoHubStatus'),'自动页状态需要独立渲染圆点和文字');
+    assert(js.includes("return d.toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false})"),'观看保号要显示真实下一次时间');
+    assert(!js.includes("return info.count+' 个'"),'自动页状态不能继续拼数量');
+    assert(js.includes("st.time?' is-time'"),'观看保号时间需要额外间距标记');
+    assert(js.includes("st.dot?'':' no-dot'"),'测能力/AI助手需要保留无圆点占位');
+    assert(html.includes('#mAutoHub .mset-state{'),'状态区必须有固定宽度样式');
+    assert(html.includes('width:calc(3.3em + 10px)'),'状态区宽度要容纳圆点和 01:00');
+    assert(html.includes('font-variant-numeric:tabular-nums'),'时间必须使用等宽数字');
+    assert(html.includes('#mAutoHub .mset-state.is-time .mset-state-text{padding-left:.3em}'),'时间与圆点要多留 0.3em');
+    assert(html.includes('#mAutoHub .mset-state.off .mset-dot'),'已关闭必须使用暗灰圆点');
   });
   const declared=(fs.readFileSync(__filename,'utf8').match(/^\s*await test\(/gm)||[]).length;
   if(failures.length)throw new Error('前端回归失败 '+failures.length+' 项：'+failures.map(([n])=>n).join('；'));

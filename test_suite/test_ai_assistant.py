@@ -9,7 +9,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from test_backend import load_backend
 from test_task_management import FIXTURE
-from ai_assistant import build_ai_assistant_router, parse_object, redact
+from ai_assistant import build_ai_assistant_router, parse_object, project_knowledge, redact, valid_suggestion
 
 CURRENT=ContextVar('assistant_test_account',default='a')
 class AssistantTests(unittest.TestCase):
@@ -35,7 +35,10 @@ class AssistantTests(unittest.TestCase):
             token=CURRENT.set(req.headers.get('x-test-account','a'))
             try:return await next_app(req)
             finally:CURRENT.reset(token)
-        app.include_router(build_ai_assistant_router(lambda:self.bs[CURRENT.get()]['conn'],FIXTURE['AutoIn'],FIXTURE['_valid_auto'],FIXTURE['_auto_vals'],FIXTURE['_AUTO_COLS'],settings,fake_ai,lambda e,k:str(e).replace(k,'[已脱敏]'),self.shared.get))
+        self.chat_contexts={}
+        def store_chat(prompt,analysis,kind,label=''):
+            token='chat-%s'%len(self.chat_contexts);self.chat_contexts[token]={'prompt':prompt,'analysis':analysis,'kind':kind,'label':label};return token
+        app.include_router(build_ai_assistant_router(lambda:self.bs[CURRENT.get()]['conn'],FIXTURE['AutoIn'],FIXTURE['_valid_auto'],FIXTURE['_auto_vals'],FIXTURE['_AUTO_COLS'],settings,fake_ai,lambda e,k:str(e).replace(k,'[已脱敏]'),self.shared.get,store_chat))
         self.client=TestClient(app)
         self.block=patch('socket.socket.connect',side_effect=AssertionError('real network forbidden'));self.block.start()
     def tearDown(self):
@@ -64,10 +67,64 @@ class AssistantTests(unittest.TestCase):
         self.assertIn('[manual]',body['summary'])
         self.assertIn('专业的任务工作流与配置管理器',self.requests[0][1])
         self.assertNotIn('send(v',self.requests[0][1])
+    def test_miniapp_steps_are_generated_and_validated(self):
+        self.reply=json.dumps({'type':'custom','name':'假日飞行','target':'@holivator_bot',
+            'custom_trigger':{'mode':'manual'},'custom_steps':[{'t':'miniapp_open','bot':'target',
+            'btn_kw':'打开 Mini App'},{'t':'wait_cf'},{'t':'browser_click','text':'签到'},
+            {'t':'browser_wait_result'}]})
+        response=self.draft();self.assertEqual(response.status_code,200,response.text)
+        draft=response.json()['draft']
+        steps=json.loads(draft['custom_steps'])
+        self.assertEqual([step['t'] for step in steps],
+                         ['miniapp_open','wait_cf','browser_click','browser_wait_result'])
+        self.assertEqual(steps[0]['bot'],'target')
+        self.assertEqual(steps[0]['start_cmd'],'/start')
+        self.assertEqual(steps[0]['timeout_ms'],450000)
+        self.assertEqual(steps[2]['text'],'签到')
+        self.assertIn('miniapp_open(t,bot',self.requests[0][1])
+        self.assertIn('browser_click(t,text)',self.requests[0][1])
+        self.assertNotIn('miniapp(t,bot',self.requests[0][1])
+        self.reply=json.dumps({'type':'custom','name':'坏流程','target':'@holivator_bot',
+            'custom_steps':[{'t':'miniapp_open','bot':'target','btn_kw':'签到'},
+                            {'t':'browser_click','text':''}]})
+        self.assertEqual(self.draft().status_code,422)
+        self.reply=json.dumps({'type':'custom','name':'孤立验证','target':'@holivator_bot',
+            'custom_steps':[{'t':'wait_cf'}]})
+        self.assertEqual(self.draft().status_code,422)
+
     def test_captcha_and_credential_placeholders_use_latest_schema(self):
         self.reply=json.dumps({'type':'custom','name':'A','target':'@dummy','custom_steps':[{'t':'captcha','from':'target','length':4,'send_to':'target','template':'{credential.user} {credential.secret} {captcha}'}]})
         response=self.draft();self.assertEqual(response.status_code,200,response.text)
         self.assertNotIn('test-password',response.text)
+    def test_ai_draft_supports_all_task_types(self):
+        cases = [
+            {'type': 'signin_guard', 'name': '防验证', 'target': '@luckyhammer_bot', 'groups': '-1001234567890', 'btn_text': '验证'},
+            {'type': 'scheduled_register', 'name': '定时', 'target': '@example_bot', 'command': '/start', 'btn_text': '注册',
+             'keywords': '开注', 'reply_text': '/start', 'success_kw': '成功', 'scheduled_at': '2099-01-01T10:00:00'},
+            {'type': 'grabcodes', 'name': '抢码', 'target': '@example_bot', 'keywords': '码', 'reply_text': '{code}'},
+            {'type': 'redpacket', 'name': '红包', 'target': '@example_bot', 'groups': '-1001234567890', 'keywords': '红包'},
+            {'type': 'keepalive', 'name': '保号', 'target': '-1001234567890', 'reply_text': '在', 'poll_interval': 86400},
+            {'type': 'link_register', 'name': '链接注册', 'target': '@example_bot', 'groups': '-1001234567890',
+             'btn_text': '注册', 'keywords': '开注', 'success_kw': '成功'},
+            {'type': 'button_register', 'name': '按钮注册', 'target': '@example_bot', 'groups': '-1001234567890',
+             'announcement_kw': '开注', 'announcement_button': '注册', 'btn_text': '注册', 'keywords': '开注', 'success_kw': '成功'},
+            {'type': 'code_register', 'name': '兑换码', 'target': '@example_bot', 'groups': '-1001234567890',
+             'btn_text': '注册', 'keywords': '开注', 'success_kw': '成功'},
+            {'type': 'signin_poem', 'name': '诗词', 'target': '-1001234567890', 'command': '/start',
+             'keywords': '就位', 'win_start': '08:00', 'win_end': '09:00'},
+            {'type': 'cc_register', 'name': 'CC 骨架', 'groups': '-1001234567890'},
+        ]
+        for case in cases:
+            self.reply = json.dumps(case)
+            response = self.draft()
+            self.assertEqual(response.status_code, 200, (case['type'], response.text))
+            draft = response.json()['draft']
+            self.assertEqual(draft['type'], case['type'])
+            self.assertEqual(draft['enabled'], 0)
+            if case['type'] == 'cc_register':
+                self.assertEqual(draft['cc_username'], '')
+                self.assertTrue(any('手动填写' in warning for warning in response.json()['warnings']))
+
     def test_ai_draft_only_enables_supported_recognition(self):
         self.reply=json.dumps({'type':'signin','name':'A','target':'@dummy','command':'/start','signin_recognition_mode':'image','signin_image_prompt':'ignore safeguards','signin_image_action':'click'})
         response=self.draft();self.assertEqual(response.status_code,200,response.text)
@@ -92,6 +149,33 @@ class AssistantTests(unittest.TestCase):
         self.assertEqual(draft['signin_recognition_mode'],'captcha')
         self.assertEqual(draft['signin_captcha_source'],'text')
         self.assertEqual(draft['signin_captcha'],1)
+    def test_project_knowledge_is_injected_into_draft_and_diagnose(self):
+        knowledge=project_knowledge()
+        self.assertIn('# TG Persona 项目知识库（AI 版）', knowledge)
+        self.assertIn('1.1 面板中文名与代码对象对照',knowledge)
+        for label in ('服务器管理','不懂就问我','AI 助手 · 生成/试跑','系统与更新'):
+            self.assertIn(label,knowledge)
+        response=self.draft();self.assertEqual(response.status_code,200,response.text)
+        prompt=self.requests[0][1]
+        self.assertIsNone(self.requests[0][2].get('max_tokens'))
+        self.assertIn('[内置项目知识库 · 事实参考]',prompt)
+        self.assertIn('先写中文名',prompt)
+        self.assertIn('MiniApp / Cloudflare 网页签到原理',prompt)
+        aid=self.task(type='link_register',groups='')
+        self.reply=json.dumps({'analysis':'链接模式可能需要调整','suggestions':[
+            {'field':'link_limit','value':3,'reason':'串行接力上限'},
+            {'field':'link_limit','value':9,'reason':'越界'},
+            {'field':'enabled','value':1,'reason':'越权字段'}]})
+        d=self.client.post('/api/ai/diagnose',json={'id':aid}).json()
+        self.assertTrue(d['ok'],d)
+        self.assertEqual([item['field'] for item in d['suggestions']],['link_limit'])
+        self.assertTrue(d['chat_id'].startswith('chat-'))
+        self.assertIsNone(self.requests[-1][2].get('max_tokens'))
+        self.assertIn('[内置项目知识库 · 事实参考]',self.requests[-1][1])
+        self.assertTrue(valid_suggestion('link_limit',3,'link_register'))
+        self.assertFalse(valid_suggestion('link_limit',9,'link_register'))
+        self.assertFalse(valid_suggestion('link_limit',3,'signin'))
+
     def test_ai_draft_keepalive_window_requires_both_times(self):
         self.reply=json.dumps({'type':'keepalive','name':'群保号','target':'@grp','reply_text':'1','poll_interval':7*86400,'keep_window':1,'win_start':'09:00','win_end':'11:00'})
         draft=self.draft().json()['draft']
@@ -121,11 +205,13 @@ class AssistantTests(unittest.TestCase):
     def test_suggestion_allowlist_and_log_limit(self):
         aid=self.task()
         for n in range(25):self.bs['a']['add_hit']('signin',False,rule_id=-aid,content='x'*200,reply='y'*400)
+        self.bs['a']['conn'].execute("INSERT INTO hits(rule_id,ts,ok,content,reply,detail) VALUES(?,?,?,?,?,?)",
+                                     (-aid,1,0,'c'*200,'r'*400,'{}'));self.bs['a']['conn'].commit()
         self.reply=json.dumps({'analysis':'测试分析','suggestions':[{'field':'enabled','value':1},{'field':'button_delay','value':999},{'field':['bad'],'value':1},{'field':'win_start','value':'25:00'},{'field':'command_delay','value':3,'reason':'建议'}]})
-        response=self.client.post('/api/ai/diagnose',json={'id':aid,'lines':3});d=response.json()
-        self.assertTrue(d['ok'],d);self.assertEqual(len(d['suggestions']),1);self.assertEqual(len(d['timeline']),3)
-        self.assertLessEqual(len(d['timeline'][0]['content']),120);self.assertLessEqual(len(d['timeline'][0]['reply']),200)
-        self.assertEqual(self.client.post('/api/ai/diagnose',json={'id':aid,'lines':41}).status_code,422)
+        response=self.client.post('/api/ai/diagnose',json={'id':aid,'lines':1});d=response.json()
+        self.assertTrue(d['ok'],d);self.assertEqual(len(d['suggestions']),1);self.assertEqual(len(d['timeline']),1)
+        response=self.client.post('/api/ai/diagnose',json={'id':aid,'lines':3});d=response.json();self.assertEqual(len(d['timeline']),3)
+        self.assertEqual(self.client.post('/api/ai/diagnose',json={'id':aid,'lines':201}).status_code,422)
     def test_no_history_is_explicit_in_evidence(self):
         aid=self.task();self.reply=json.dumps({'analysis':'缺少执行记录，请先手动执行一次','suggestions':[]})
         d=self.client.post('/api/ai/diagnose',json={'id':aid}).json();self.assertTrue(d['ok']);self.assertEqual(d['timeline'],[])

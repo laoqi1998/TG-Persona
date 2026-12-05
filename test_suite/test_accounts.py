@@ -140,7 +140,7 @@ class AccountsTest(unittest.IsolatedAsyncioTestCase):
                        patch.object(socket, 'create_connection', side_effect=AssertionError('NO NETWORK')),
                        patch.object(urllib.request, 'urlopen', side_effect=AssertionError('NO NETWORK')),
                        patch.dict(os.environ, {'PANEL_PASSWORD': 'offline-panel-test', 'TRUSTED_PROXIES': ''}),
-                       patch.dict(sys.modules, {'updater': SimpleNamespace(snapshot=Mock(return_value={'ok': True}),
+                       patch.dict(sys.modules, {'updater': SimpleNamespace(current_version=lambda: 'test', snapshot=Mock(return_value={'ok': True}),
                             fetch_latest=Mock(), start_update=Mock(return_value={'ok': True}),
                             list_backups=Mock(return_value={'backups': []}), cleanup_backups=Mock(return_value={'ok': True}))})]
         for guard in self.guards:
@@ -370,8 +370,8 @@ class AccountsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second.client.signins, [('00000000002', '00002', None)])
         self.assertNotEqual(first.client.session, second.client.session)
         self.assertGreaterEqual(FakeTelegramClient.max_simultaneous, 2)
-        self.assertEqual(len(first.client.handlers), 6)
-        self.assertEqual(len(second.client.handlers), 6)
+        self.assertEqual(len(first.client.handlers), 7)
+        self.assertEqual(len(second.client.handlers), 7)
         self.assertTrue(first.watcher_task is not second.watcher_task)
         self.assertTrue(first.health_task is not second.health_task)
         self.assertEqual((Path(second.session_path + '.session')).stat().st_mode & 0o777, 0o600)
@@ -615,6 +615,8 @@ class AccountsTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.rt().tg_state['phase'], 'ready')
             self.assertEqual(self.rt(aid).tg_state['phase'], 'ready')
             self.assertIsNone(self.rt(no_session).client)
+            self.assertEqual(self.rt(no_session).tg_state['phase'], 'error')
+            self.assertIn('未找到登录会话', self.rt(no_session).tg_state['err'])
             self.assertNotEqual(self.rt().client.session, self.rt(aid).client.session)
         self.assertTrue(all(runtime.closed for runtime in self.main.account_registry.accounts.values()))
 
